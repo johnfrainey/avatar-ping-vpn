@@ -16,6 +16,7 @@ OUT_DIR="$ROOT_DIR/xray/libs"
 OUT_AAR="$OUT_DIR/libxraybridge.aar"
 ANDROID_API="${ANDROID_API:-24}"
 TARGETS="${TARGETS:-android/arm64,android/arm,android/amd64}"
+GOMOBILE_VERSION="v0.0.0-20250813145510-f12310a0cfd9"
 
 mkdir -p "$OUT_DIR"
 
@@ -31,8 +32,8 @@ fi
 
 if ! command -v gomobile >/dev/null 2>&1; then
   echo "Installing gomobile and gobind..."
-  go install golang.org/x/mobile/cmd/gomobile@latest
-  go install golang.org/x/mobile/cmd/gobind@latest
+  go install "golang.org/x/mobile/cmd/gomobile@$GOMOBILE_VERSION"
+  go install "golang.org/x/mobile/cmd/gobind@$GOMOBILE_VERSION"
 fi
 
 export PATH="$(go env GOPATH)/bin:$PATH"
@@ -46,7 +47,7 @@ if [ -n "${XRAY_CORE_REF:-}" ]; then
   go get "github.com/xtls/xray-core@${XRAY_CORE_REF}"
 fi
 echo "Resolving Go modules (official XTLS/Xray-core)..."
-go mod tidy
+go mod download
 go vet ./...
 go test -v ./...
 
