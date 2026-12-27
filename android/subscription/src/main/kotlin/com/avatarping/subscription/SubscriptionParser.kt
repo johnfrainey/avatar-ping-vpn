@@ -3,6 +3,7 @@ package com.avatarping.subscription
 import com.avatarping.config.ConfigParser
 import com.avatarping.config.ParseResult
 import com.avatarping.core.model.ServerProfile
+import com.avatarping.core.security.LogRedactor
 
 data class SubscriptionUserInfo(
     val uploadBytes: Long? = null,
@@ -27,15 +28,16 @@ object SubscriptionParser {
     )
 
     /**
-     * Parses raw subscription bodies (plain share-link lines, Base64-encoded link lists,
-     * or single/array Xray JSON configs).
+     * Parses raw subscription bodies (plain share-link lines, Base64-encoded link lists
+     * including URL-safe/unpadded Base64 with BOM/CRLF, or Xray JSON configs).
+     * Never silently converts unsupported lines; records redacted rejection reasons.
      */
     fun parseBody(
         rawBody: String,
         groupName: String,
         subscriptionId: String
     ): ParsedSubscription {
-        val trimmed = rawBody.trim()
+        val trimmed = rawBody.removePrefix("\uFEFF").trim()
         if (trimmed.isEmpty()) {
             return ParsedSubscription(emptyList(), 0, listOf("Subscription body is empty."))
         }
@@ -44,12 +46,12 @@ object SubscriptionParser {
             trimmed
         } else {
             ConfigParser.decodeBase64Flexible(trimmed) ?: trimmed
-        }
+        }.removePrefix("\uFEFF")
 
         if (normalizedBody.trim().startsWith("{")) {
             return when (val r = ConfigParser.parse(normalizedBody, groupName, subscriptionId)) {
                 is ParseResult.Success -> ParsedSubscription(listOf(r.profile), 0, emptyList())
-                is ParseResult.Failure -> ParsedSubscription(emptyList(), 1, listOf(r.reason))
+                is ParseResult.Failure -> ParsedSubscription(emptyList(), 1, listOf(LogRedactor.redact(r.reason)))
             }
         }
 
@@ -67,7 +69,7 @@ object SubscriptionParser {
                 is ParseResult.Success -> servers += result.profile
                 is ParseResult.Failure -> {
                     rejected++
-                    if (errors.size < 10) errors += result.reason
+                    if (errors.size < 20) errors += LogRedactor.redact(result.reason)
                 }
             }
         }
