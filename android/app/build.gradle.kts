@@ -93,6 +93,7 @@ dependencies {
     implementation(project(":xray"))
     implementation(project(":vpn"))
     implementation(project(":ui"))
+    implementation(files("../xray/libs/libxraybridge.aar"))
 
     implementation(libs.androidx.core.ktx)
     implementation(libs.androidx.appcompat)
