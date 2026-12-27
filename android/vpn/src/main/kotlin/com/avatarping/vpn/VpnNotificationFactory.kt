@@ -34,7 +34,8 @@ object VpnNotificationFactory {
         context: Context,
         status: VpnRuntimeStatus,
         launchIntent: PendingIntent?,
-        disconnectActionIntent: PendingIntent
+        disconnectActionIntent: PendingIntent,
+        smallIconResId: Int = android.R.drawable.ic_lock_lock
     ): Notification {
         ensureChannel(context)
         val title = when (status.state) {
@@ -54,7 +55,7 @@ object VpnNotificationFactory {
         }
 
         return NotificationCompat.Builder(context, CHANNEL_ID)
-            .setSmallIcon(android.R.drawable.ic_lock_lock)
+            .setSmallIcon(smallIconResId)
             .setContentTitle(title)
             .setContentText(text)
             .setOngoing(status.state == ConnectionState.CONNECTED || status.state == ConnectionState.CONNECTING)

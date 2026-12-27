@@ -92,6 +92,7 @@ data class ServerProfile(
     val wsHost: String? = null,
     val grpcServiceName: String? = null,
     val grpcMode: String? = null,
+    val grpcAuthority: String? = null,
     val httpUpgradePath: String? = null,
     val httpUpgradeHost: String? = null,
     val tcpHeaderType: String? = null,

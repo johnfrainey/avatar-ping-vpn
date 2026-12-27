@@ -102,6 +102,7 @@ object ConfigParser {
             wsHost = if (transport == TransportType.WEBSOCKET) params["host"] else null,
             grpcServiceName = if (transport == TransportType.GRPC) params["serviceName"] else null,
             grpcMode = if (transport == TransportType.GRPC) params["mode"] ?: "gun" else null,
+            grpcAuthority = if (transport == TransportType.GRPC) params["authority"]?.takeIf { it.isNotBlank() } else null,
             httpUpgradePath = if (transport == TransportType.HTTP_UPGRADE) params["path"] else null,
             httpUpgradeHost = if (transport == TransportType.HTTP_UPGRADE) params["host"] else null,
             tcpHeaderType = if (transport == TransportType.TCP) params["headerType"] else null,
@@ -190,7 +191,7 @@ object ConfigParser {
         val transport = parseTransport(params["type"], warnings)
         val security = parseSecurity(params["security"] ?: "tls", warnings)
 
-        val knownKeys = setOf("type", "security", "sni", "alpn", "fp", "pbk", "sid", "spx", "path", "host", "serviceName", "mode", "allowInsecure", "insecure", "headerType", "flow")
+        val knownKeys = setOf("type", "security", "sni", "alpn", "fp", "pbk", "sid", "spx", "path", "host", "serviceName", "mode", "authority", "allowInsecure", "insecure", "headerType", "flow")
         val profile = ServerProfile(
             id = UUID.randomUUID().toString(),
             name = name,
@@ -214,6 +215,7 @@ object ConfigParser {
             wsHost = if (transport == TransportType.WEBSOCKET) params["host"] else null,
             grpcServiceName = if (transport == TransportType.GRPC) params["serviceName"] else null,
             grpcMode = if (transport == TransportType.GRPC) params["mode"] ?: "gun" else null,
+            grpcAuthority = if (transport == TransportType.GRPC) params["authority"]?.takeIf { it.isNotBlank() } else null,
             httpUpgradePath = if (transport == TransportType.HTTP_UPGRADE) params["path"] else null,
             httpUpgradeHost = if (transport == TransportType.HTTP_UPGRADE) params["host"] else null,
             extraFields = params.filterKeys { it !in knownKeys },
@@ -331,6 +333,12 @@ object ConfigParser {
 
     private fun parseHttpProxy(raw: String, groupName: String, subscriptionId: String?): ParseResult = runCatching {
         val uri = URI(raw)
+        val hasPathOrSub = !uri.rawPath.isNullOrBlank() && uri.rawPath != "/"
+        if (hasPathOrSub && uri.port == -1 && uri.rawUserInfo.isNullOrBlank()) {
+            return ParseResult.Failure(
+                "This URL looks like a subscription link rather than an HTTP proxy. Add it in the Subscriptions screen."
+            )
+        }
         val host = uri.host ?: return ParseResult.Failure("HTTP proxy URI is missing host.")
         val port = uri.port.takeIf { it in 1..65535 }
             ?: if (uri.scheme.equals("https", true)) 443 else 80

@@ -29,7 +29,7 @@ interface XrayEngine {
     fun validateConfig(configJson: String): Result<Unit>
     fun start(configJson: String, callback: XrayEventCallback): Result<Unit>
     fun stop(): Result<Unit>
-    fun queryTrafficCounters(): XrayTrafficCounters
+    fun queryTrafficCounters(outboundTag: String = "proxy"): XrayTrafficCounters
     fun measureActiveDelay(targetUrl: String, timeoutMs: Long): Result<Long>
     fun measureOutboundDelay(configJson: String, targetUrl: String, timeoutMs: Long): Result<Long>
 }

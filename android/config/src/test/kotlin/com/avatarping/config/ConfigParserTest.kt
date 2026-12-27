@@ -5,6 +5,7 @@ import com.avatarping.core.model.Protocol
 import com.avatarping.core.model.SecurityType
 import com.avatarping.core.model.TransportType
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import java.util.Base64
@@ -45,15 +46,19 @@ class ConfigParserTest {
     }
 
     @Test
-    fun parsesTrojanGrpcLink() {
-        val uri = "trojan://secretpass@tr.example.com:8443?type=grpc&security=tls&sni=tr.example.com&serviceName=grpcSvc#Turkey"
+    fun parsesTrojanGrpcLinkWithAuthority() {
+        val uri = "trojan://secretpass@tr.example.com:8443?type=grpc&security=tls&sni=tr.example.com&serviceName=grpcSvc&authority=grpc.example.com#Turkey"
         val result = ConfigParser.parse(uri)
         assertTrue(result is ParseResult.Success)
         val p = (result as ParseResult.Success).profile
         assertEquals(Protocol.TROJAN, p.protocol)
         assertEquals(TransportType.GRPC, p.transport)
         assertEquals("grpcSvc", p.grpcServiceName)
+        assertEquals("grpc.example.com", p.grpcAuthority)
         assertEquals("TR", p.countryCode)
+
+        val built = XrayJsonBuilder.buildClientConfig(p, AppSettings())
+        assertTrue(built.contains("\"authority\": \"grpc.example.com\""))
     }
 
     @Test
@@ -72,13 +77,37 @@ class ConfigParserTest {
     }
 
     @Test
-    fun validatesAndBuildsXrayJsonWithStats() {
+    fun validatesAndBuildsXrayJsonWithoutGeoipDependency() {
         val uri = "vless://11111111-2222-3333-4444-555555555555@node.example.com:443?security=tls&type=httpupgrade&path=/up&host=node.example.com#Node"
         val p = (ConfigParser.parse(uri) as ParseResult.Success).profile
         val built = XrayJsonBuilder.buildClientConfig(p, AppSettings())
         assertTrue(built.contains("\"httpupgrade\""))
         assertTrue(built.contains("\"statsOutboundUplink\": true"))
-        assertTrue(built.contains("\"outboundTag\": \"direct\""))
+        assertTrue(built.contains("\"192.168.0.0/16\""))
+        assertTrue(built.contains("\"protocol\": \"dns\""))
+        assertFalse(built.contains("geoip:private"))
+    }
+
+    @Test
+    fun normalizesRawJsonForStatsTagAndSocksInbound() {
+        val rawJson = """
+            {
+              "remarks": "Custom Xray",
+              "outbounds": [{"tag": "custom-out", "protocol": "freedom"}]
+            }
+        """.trimIndent()
+        val p = (ConfigParser.parse(rawJson) as ParseResult.Success).profile
+        val meta = XrayJsonBuilder.buildClientConfigWithMeta(p, AppSettings(socksPort = 10818))
+        assertEquals("custom-out", meta.primaryOutboundTag)
+        assertEquals(10818, meta.socksPort)
+        assertTrue(meta.configJson.contains("\"statsOutboundUplink\": true"))
+        assertTrue(meta.configJson.contains("\"protocol\": \"socks\""))
+    }
+
+    @Test
+    fun rejectsSubscriptionUrlInHttpProxyParser() {
+        val result = ConfigParser.parse("https://panel.example.com/sub/secret-token")
+        assertTrue(result is ParseResult.Failure)
     }
 
     @Test

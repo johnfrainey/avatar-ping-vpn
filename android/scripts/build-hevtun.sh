@@ -32,6 +32,7 @@ cat > "$SRC_DIR/Application.mk" <<EOF
 APP_ABI := $APP_ABI
 APP_PLATFORM := $APP_PLATFORM
 APP_OPTIM := release
+APP_CFLAGS := -DPKGNAME=hev/htproxy -DCLSNAME=TProxyService
 EOF
 
 echo "Building libhev-socks5-tunnel.so for ABIs: $APP_ABI..."

@@ -64,11 +64,12 @@ class XrayBridgeAdapter : XrayEngine {
         active?.stop()
     }
 
-    override fun queryTrafficCounters(): XrayTrafficCounters {
+    override fun queryTrafficCounters(outboundTag: String): XrayTrafficCounters {
         val active = controller ?: return XrayTrafficCounters(0L, 0L)
+        val tag = outboundTag.ifBlank { "proxy" }
         return XrayTrafficCounters(
-            outboundUplinkBytes = active.queryStats("outbound>>>proxy>>>traffic>>>uplink"),
-            outboundDownlinkBytes = active.queryStats("outbound>>>proxy>>>traffic>>>downlink")
+            outboundUplinkBytes = active.queryStats("outbound>>>$tag>>>traffic>>>uplink"),
+            outboundDownlinkBytes = active.queryStats("outbound>>>$tag>>>traffic>>>downlink")
         )
     }
 

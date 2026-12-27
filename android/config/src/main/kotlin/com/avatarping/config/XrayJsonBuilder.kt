@@ -7,29 +7,62 @@ import com.avatarping.core.model.ServerProfile
 import com.avatarping.core.model.TransportType
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonArray
+import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.buildJsonArray
 import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.contentOrNull
+import kotlinx.serialization.json.intOrNull
+import kotlinx.serialization.json.jsonArray
+import kotlinx.serialization.json.jsonObject
+import kotlinx.serialization.json.jsonPrimitive
 import kotlinx.serialization.json.put
 import kotlinx.serialization.json.putJsonArray
 import kotlinx.serialization.json.putJsonObject
 
+data class BuiltXrayConfig(
+    val configJson: String,
+    val primaryOutboundTag: String,
+    val socksPort: Int
+)
+
 /**
  * Generates real Xray-core configuration JSON matching the official Xray schema.
- * Supports VLESS, VMess, Trojan, Shadowsocks, SOCKS, HTTP, TCP/WS/gRPC/HTTPUpgrade,
- * TLS, REALITY, XTLS Vision, DNS routing, sniffing, stats counters, and optional fragment dialer.
+ *
+ * Key guarantees:
+ * - Uses explicit private RFC1918/loopback/link-local CIDRs instead of `geoip:private`
+ *   so Xray-core never crashes when `geoip.dat` is absent from app assets.
+ * - Normalizes imported `RAW_JSON` profiles to ensure `stats`, `policy.system`, and a local
+ *   UDP-enabled SOCKS5 inbound matching `hev-socks5-tunnel` are present when connecting.
  */
 object XrayJsonBuilder {
-    private val prettyJson = Json { prettyPrint = true }
+    private val prettyJson = Json { prettyPrint = true; ignoreUnknownKeys = true }
+
+    private val privateCidrs = listOf(
+        "127.0.0.0/8",
+        "10.0.0.0/8",
+        "172.16.0.0/12",
+        "192.168.0.0/16",
+        "169.254.0.0/16",
+        "::1/128",
+        "fc00::/7",
+        "fe80::/10"
+    )
 
     fun buildClientConfig(
         profile: ServerProfile,
         settings: AppSettings,
         includeLocalInbounds: Boolean = true
-    ): String {
+    ): String = buildClientConfigWithMeta(profile, settings, includeLocalInbounds).configJson
+
+    fun buildClientConfigWithMeta(
+        profile: ServerProfile,
+        settings: AppSettings,
+        includeLocalInbounds: Boolean = true
+    ): BuiltXrayConfig {
         if (profile.protocol == Protocol.RAW_JSON && !profile.rawJson.isNullOrBlank()) {
-            return profile.rawJson!!
+            return normalizeRawJson(profile.rawJson!!, settings, includeLocalInbounds)
         }
 
         val root = buildJsonObject {
@@ -67,6 +100,10 @@ object XrayJsonBuilder {
                     put("protocol", "blackhole")
                     putJsonObject("settings") {}
                 })
+                add(buildJsonObject {
+                    put("tag", "dns-out")
+                    put("protocol", "dns")
+                })
                 if (settings.enableFragmentation && profile.fragment != null) {
                     add(buildJsonObject {
                         put("tag", "fragment")
@@ -84,41 +121,116 @@ object XrayJsonBuilder {
             putJsonObject("routing") {
                 put("domainStrategy", "IPIfNonMatch")
                 putJsonArray("rules") {
+                    if (includeLocalInbounds) {
+                        add(buildJsonObject {
+                            put("type", "field")
+                            putJsonArray("inboundTag") {
+                                add(JsonPrimitive("socks-in"))
+                            }
+                            put("port", "53")
+                            put("outboundTag", "dns-out")
+                        })
+                    }
                     add(buildJsonObject {
                         put("type", "field")
                         putJsonArray("ip") {
-                            add(JsonPrimitive("geoip:private"))
+                            privateCidrs.forEach { add(JsonPrimitive(it)) }
                         }
                         put("outboundTag", "direct")
                     })
                 }
             }
         }
-        return prettyJson.encodeToString(JsonObject.serializer(), root)
+        return BuiltXrayConfig(
+            configJson = prettyJson.encodeToString(JsonObject.serializer(), root),
+            primaryOutboundTag = "proxy",
+            socksPort = settings.socksPort
+        )
+    }
+
+    private fun normalizeRawJson(
+        rawJson: String,
+        settings: AppSettings,
+        includeLocalInbounds: Boolean
+    ): BuiltXrayConfig {
+        val parsed = runCatching { prettyJson.parseToJsonElement(rawJson).jsonObject }.getOrNull()
+            ?: return BuiltXrayConfig(rawJson, "proxy", settings.socksPort)
+
+        val mutable = parsed.toMutableMap()
+
+        // Ensure stats and outbound traffic policy are always enabled.
+        if (!mutable.containsKey("stats")) {
+            mutable["stats"] = buildJsonObject {}
+        }
+        val policyObj = mutable["policy"]?.let { runCatching { it.jsonObject.toMutableMap() }.getOrNull() }
+            ?: mutableMapOf()
+        val systemObj = policyObj["system"]?.let { runCatching { it.jsonObject.toMutableMap() }.getOrNull() }
+            ?: mutableMapOf()
+        systemObj["statsOutboundUplink"] = JsonPrimitive(true)
+        systemObj["statsOutboundDownlink"] = JsonPrimitive(true)
+        policyObj["system"] = JsonObject(systemObj)
+        mutable["policy"] = JsonObject(policyObj)
+
+        val primaryOutboundTag = parsed["outbounds"]
+            ?.let { runCatching { it.jsonArray.firstOrNull()?.jsonObject }.getOrNull() }
+            ?.get("tag")
+            ?.let { runCatching { it.jsonPrimitive.contentOrNull }.getOrNull() }
+            ?.takeIf { it.isNotBlank() }
+            ?: "proxy"
+
+        val finalSocksPort = if (includeLocalInbounds) {
+            val existingInbounds = parsed["inbounds"]
+                ?.let { runCatching { it.jsonArray.toMutableList() }.getOrNull() }
+                ?: mutableListOf<JsonElement>()
+            val existingSocks = existingInbounds.firstOrNull { el ->
+                runCatching { el.jsonObject["protocol"]?.jsonPrimitive?.contentOrNull?.equals("socks", true) == true }
+                    .getOrDefault(false)
+            }?.jsonObject
+            val existingPort = existingSocks?.get("port")?.let { runCatching { it.jsonPrimitive.intOrNull }.getOrNull() }
+
+            if (existingSocks != null && existingPort != null && existingPort in 1..65535) {
+                existingPort
+            } else {
+                existingInbounds.add(0, buildSocksInbound(settings))
+                mutable["inbounds"] = JsonArray(existingInbounds)
+                settings.socksPort
+            }
+        } else {
+            mutable["inbounds"] = buildJsonArray {}
+            settings.socksPort
+        }
+
+        return BuiltXrayConfig(
+            configJson = prettyJson.encodeToString(JsonObject.serializer(), JsonObject(mutable)),
+            primaryOutboundTag = primaryOutboundTag,
+            socksPort = finalSocksPort
+        )
+    }
+
+    private fun buildSocksInbound(settings: AppSettings): JsonObject = buildJsonObject {
+        put("tag", "socks-in")
+        put("listen", "127.0.0.1")
+        put("port", settings.socksPort)
+        put("protocol", "socks")
+        putJsonObject("settings") {
+            put("auth", "noauth")
+            put("udp", true)
+        }
+        if (settings.enableSniffing) {
+            putJsonObject("sniffing") {
+                put("enabled", true)
+                putJsonArray("destOverride") {
+                    add(JsonPrimitive("http"))
+                    add(JsonPrimitive("tls"))
+                    add(JsonPrimitive("quic"))
+                }
+                put("routeOnly", false)
+            }
+        }
     }
 
     private fun buildInbounds(settings: AppSettings): JsonArray = buildJsonArray {
-        add(buildJsonObject {
-            put("tag", "socks-in")
-            put("listen", "127.0.0.1")
-            put("port", settings.socksPort)
-            put("protocol", "socks")
-            putJsonObject("settings") {
-                put("auth", "noauth")
-                put("udp", true)
-            }
-            if (settings.enableSniffing) {
-                putJsonObject("sniffing") {
-                    put("enabled", true)
-                    putJsonArray("destOverride") {
-                        add(JsonPrimitive("http"))
-                        add(JsonPrimitive("tls"))
-                        add(JsonPrimitive("quic"))
-                    }
-                    put("routeOnly", false)
-                }
-            }
-        })
+        add(buildSocksInbound(settings))
         add(buildJsonObject {
             put("tag", "http-in")
             put("listen", "127.0.0.1")
@@ -285,6 +397,9 @@ object XrayJsonBuilder {
                 putJsonObject("grpcSettings") {
                     put("serviceName", profile.grpcServiceName.orEmpty())
                     put("multiMode", profile.grpcMode == "multi")
+                    if (!profile.grpcAuthority.isNullOrBlank()) {
+                        put("authority", profile.grpcAuthority)
+                    }
                 }
             }
             TransportType.HTTP_UPGRADE -> {

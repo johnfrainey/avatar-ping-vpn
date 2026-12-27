@@ -70,9 +70,9 @@ class MainViewModel @Inject constructor(
     val coreVersion: String
         get() = xrayEngine.coreVersion
 
-    fun startVpnService() {
+    fun startVpnService(explicitServerId: String? = null) {
         val currentSettings = settings.value
-        val selectedId = currentSettings.selectedServerId ?: servers.value.firstOrNull()?.id
+        val selectedId = explicitServerId ?: currentSettings.selectedServerId ?: servers.value.firstOrNull()?.id
         if (selectedId == null) {
             VpnStateMachine.transitionToError(VpnError.NoServerSelected)
             return
@@ -99,7 +99,7 @@ class MainViewModel @Inject constructor(
         viewModelScope.launch {
             settingsRepository.update { it.copy(selectedServerId = profile.id) }
             if (vpnStatus.value.state == ConnectionState.CONNECTED) {
-                startVpnService()
+                startVpnService(profile.id)
             }
         }
     }

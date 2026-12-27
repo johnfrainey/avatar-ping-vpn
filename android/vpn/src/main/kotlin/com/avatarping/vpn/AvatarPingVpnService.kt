@@ -21,6 +21,7 @@ import com.avatarping.xray.SocketProtectorCallback
 import com.avatarping.xray.XrayEngine
 import com.avatarping.xray.XrayEventCallback
 import hev.htproxy.TProxyService
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -36,7 +37,7 @@ import java.io.File
  * Production Android VpnService integrating official Xray-core (via libxraybridge.aar)
  * and hev-socks5-tunnel (via libhev-socks5-tunnel.so).
  *
- * Host app wires dependencies through [VpnServiceDependencies.provider] in Application.onCreate().
+ * Host app wires dependencies through [VpnServiceDependencies] in Application.onCreate().
  */
 object VpnServiceDependencies {
     lateinit var serverRepository: ServerRepository
@@ -45,6 +46,7 @@ object VpnServiceDependencies {
     lateinit var trafficRepository: TrafficRepository
     lateinit var xrayEngine: XrayEngine
     lateinit var mainActivityClass: Class<*>
+    var notificationIconResId: Int = android.R.drawable.ic_lock_lock
 }
 
 class AvatarPingVpnService : VpnService() {
@@ -56,12 +58,17 @@ class AvatarPingVpnService : VpnService() {
     private var tunnelStarted: Boolean = false
     private var sessionStartTimeMs: Long = 0L
     private var activeServer: ServerProfile? = null
+    private var activeOutboundTag: String = "proxy"
     private var lastUplinkBytes: Long = 0L
     private var lastDownlinkBytes: Long = 0L
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         when (intent?.action) {
             ACTION_STOP -> {
+                // Cancel any in-flight connect attempt FIRST so a slow probe can never
+                // transition state back to CONNECTED after the user pressed Disconnect.
+                connectJob?.cancel()
+                connectJob = null
                 serviceScope.launch { stopVpnInternal(stopServiceSelf = true) }
                 return START_NOT_STICKY
             }
@@ -77,6 +84,8 @@ class AvatarPingVpnService : VpnService() {
     }
 
     override fun onRevoke() {
+        connectJob?.cancel()
+        connectJob = null
         serviceScope.launch {
             VpnServiceDependencies.logRepository.log(
                 LogLevel.WARN,
@@ -134,109 +143,123 @@ class AvatarPingVpnService : VpnService() {
         // Stop any previous session before establishing a new tunnel.
         teardownTunnelAndCoreSync()
 
-        // 1. Initialize Xray-core environment & asset directory.
-        val assetDir = File(filesDir, "xray-assets").absolutePath
-        deps.xrayEngine.initEnvironment(assetDir, xudpBaseKey = "").onFailure { err ->
-            failWithError(VpnError.EngineStartFailed(err.message ?: "initEnvironment failed"))
-            return
-        }
-
-        // 2. Bind VpnService.protect(fd) BEFORE starting Xray sockets to prevent routing loops.
-        deps.xrayEngine.registerSocketProtector(object : SocketProtectorCallback {
-            override fun protectSocket(fd: Int): Boolean = protect(fd)
-        }).onFailure { err ->
-            failWithError(VpnError.EngineStartFailed(err.message ?: "protect binding failed"))
-            return
-        }
-
-        // 3. Build & validate real Xray JSON config.
-        val configJson = XrayJsonBuilder.buildClientConfig(server, settings, includeLocalInbounds = true)
-        deps.xrayEngine.validateConfig(configJson).onFailure { err ->
-            failWithError(VpnError.ConfigInvalid(err.message ?: "validation failed"))
-            return
-        }
-
-        // 4. Start Xray-core engine.
-        val startResult = deps.xrayEngine.start(configJson, object : XrayEventCallback {
-            override fun onStateChanged(state: String, detail: String) {
-                serviceScope.launch {
-                    deps.logRepository.log(LogLevel.INFO, "XrayCore", "State: $state $detail".trim())
-                }
+        try {
+            // 1. Initialize Xray-core environment & asset directory.
+            val assetDir = File(filesDir, "xray-assets").absolutePath
+            deps.xrayEngine.initEnvironment(assetDir, xudpBaseKey = "").onFailure { err ->
+                failWithError(VpnError.EngineStartFailed(err.message ?: "initEnvironment failed"))
+                return
             }
 
-            override fun onLog(level: String, message: String) {
-                val parsed = runCatching { LogLevel.valueOf(level.uppercase()) }.getOrDefault(LogLevel.INFO)
-                serviceScope.launch {
-                    deps.logRepository.log(parsed, "XrayCore", message)
-                }
+            // 2. Bind VpnService.protect(fd) BEFORE starting Xray sockets to prevent routing loops.
+            deps.xrayEngine.registerSocketProtector(object : SocketProtectorCallback {
+                override fun protectSocket(fd: Int): Boolean = protect(fd)
+            }).onFailure { err ->
+                failWithError(VpnError.EngineStartFailed(err.message ?: "protect binding failed"))
+                return
             }
-        })
-        if (startResult.isFailure) {
-            failWithError(
-                VpnError.EngineStartFailed(startResult.exceptionOrNull()?.message ?: "unknown error")
+
+            // 3. Build & normalize real Xray JSON config (also normalizes RAW_JSON ports & stats).
+            val built = XrayJsonBuilder.buildClientConfigWithMeta(
+                profile = server,
+                settings = settings,
+                includeLocalInbounds = true
             )
-            return
-        }
+            activeOutboundTag = built.primaryOutboundTag
 
-        // 5. Establish Android VpnService TUN interface.
-        val pfd = establishTun(settings.mtu, settings.primaryDns, settings.secondaryDns, settings.enableIpv6, settings.routingMode, settings.selectedAppPackages)
-        if (pfd == null) {
-            deps.xrayEngine.stop()
-            deps.xrayEngine.clearSocketProtector()
-            failWithError(VpnError.TunEstablishFailed)
-            return
-        }
-        tunInterface = pfd
+            deps.xrayEngine.validateConfig(built.configJson).onFailure { err ->
+                failWithError(VpnError.ConfigInvalid(err.message ?: "validation failed"))
+                return
+            }
 
-        // 6. Start hev-socks5-tunnel to bridge TUN packets into Xray local SOCKS5 inbound.
-        val yamlFile = writeHevTunConfig(
-            socksPort = settings.socksPort,
-            mtu = settings.mtu,
-            enableIpv6 = settings.enableIpv6
-        )
-        runCatching {
-            TProxyService.TProxyStartService(yamlFile.absolutePath, pfd.fd)
-            tunnelStarted = true
-        }.onFailure { err ->
-            teardownTunnelAndCoreSync()
-            failWithError(VpnError.EngineStartFailed("hev-socks5-tunnel failed: ${err.message}"))
-            return
-        }
+            // 4. Start Xray-core engine.
+            val startResult = deps.xrayEngine.start(built.configJson, object : XrayEventCallback {
+                override fun onStateChanged(state: String, detail: String) {
+                    serviceScope.launch {
+                        deps.logRepository.log(LogLevel.INFO, "XrayCore", "State: $state $detail".trim())
+                    }
+                }
 
-        // 7. CRITICAL: Never emit CONNECTED until a real HTTPS probe succeeds through Xray-core.
-        val probeResult = deps.xrayEngine.measureActiveDelay(
-            targetUrl = settings.connectivityTestUrl,
-            timeoutMs = 8000L
-        )
-        if (probeResult.isFailure) {
-            val detail = probeResult.exceptionOrNull()?.message ?: "timeout"
+                override fun onLog(level: String, message: String) {
+                    val parsed = runCatching { LogLevel.valueOf(level.uppercase()) }.getOrDefault(LogLevel.INFO)
+                    serviceScope.launch {
+                        deps.logRepository.log(parsed, "XrayCore", message)
+                    }
+                }
+            })
+            if (startResult.isFailure) {
+                failWithError(
+                    VpnError.EngineStartFailed(startResult.exceptionOrNull()?.message ?: "unknown error")
+                )
+                return
+            }
+
+            // 5. Establish Android VpnService TUN interface.
+            val pfd = establishTun(
+                mtu = settings.mtu,
+                primaryDns = settings.primaryDns,
+                secondaryDns = settings.secondaryDns,
+                enableIpv6 = settings.enableIpv6,
+                routingMode = settings.routingMode,
+                selectedPackages = settings.selectedAppPackages
+            )
+            if (pfd == null) {
+                failWithError(VpnError.TunEstablishFailed)
+                return
+            }
+            tunInterface = pfd
+
+            // 6. Start hev-socks5-tunnel to bridge TUN packets into Xray's actual SOCKS5 port.
+            val yamlFile = writeHevTunConfig(
+                socksPort = built.socksPort,
+                mtu = settings.mtu,
+                enableIpv6 = settings.enableIpv6
+            )
+            runCatching {
+                TProxyService.TProxyStartService(yamlFile.absolutePath, pfd.fd)
+                tunnelStarted = true
+            }.onFailure { err ->
+                failWithError(VpnError.EngineStartFailed("hev-socks5-tunnel failed: ${err.message}"))
+                return
+            }
+
+            // 7. CRITICAL: Never emit CONNECTED until a real HTTPS probe succeeds through Xray-core.
+            val probeResult = deps.xrayEngine.measureActiveDelay(
+                targetUrl = settings.connectivityTestUrl,
+                timeoutMs = 8000L
+            )
+            if (probeResult.isFailure) {
+                val detail = probeResult.exceptionOrNull()?.message ?: "timeout"
+                deps.logRepository.log(
+                    LogLevel.ERROR,
+                    "ConnectivityProbe",
+                    "Real probe failed: $detail"
+                )
+                failWithError(VpnError.ConnectivityCheckFailed(detail))
+                return
+            }
+
+            val rttMs = probeResult.getOrThrow().toInt()
+            activeServer = server
+            sessionStartTimeMs = System.currentTimeMillis()
+            lastUplinkBytes = 0L
+            lastDownlinkBytes = 0L
+
+            deps.serverRepository.updateLatency(server.id, rttMs)
+            VpnStateMachine.transitionToConnected(rttMs, deps.xrayEngine.coreVersion)
             deps.logRepository.log(
-                LogLevel.ERROR,
-                "ConnectivityProbe",
-                "Real probe failed: $detail"
+                LogLevel.INFO,
+                "VpnService",
+                "Connected to '${server.name}' (Xray ${deps.xrayEngine.coreVersion}, RTT ${rttMs}ms)"
             )
+            updateNotification()
+
+            startTrafficPolling()
+            startNetworkMonitor(settings.autoReconnect)
+        } catch (ce: CancellationException) {
             teardownTunnelAndCoreSync()
-            failWithError(VpnError.ConnectivityCheckFailed(detail))
-            return
+            throw ce
         }
-
-        val rttMs = probeResult.getOrThrow().toInt()
-        activeServer = server
-        sessionStartTimeMs = System.currentTimeMillis()
-        lastUplinkBytes = 0L
-        lastDownlinkBytes = 0L
-
-        deps.serverRepository.updateLatency(server.id, rttMs)
-        VpnStateMachine.transitionToConnected(rttMs, deps.xrayEngine.coreVersion)
-        deps.logRepository.log(
-            LogLevel.INFO,
-            "VpnService",
-            "Connected to '${server.name}' (Xray ${deps.xrayEngine.coreVersion}, RTT ${rttMs}ms)"
-        )
-        updateNotification()
-
-        startTrafficPolling()
-        startNetworkMonitor(settings.autoReconnect)
     }
 
     private suspend fun stopVpnInternal(stopServiceSelf: Boolean) {
@@ -336,24 +359,25 @@ class AvatarPingVpnService : VpnService() {
 
     private fun writeHevTunConfig(socksPort: Int, mtu: Int, enableIpv6: Boolean): File {
         val file = File(cacheDir, "hevtun.yml")
-        val content = """
-            tunnel:
-              name: tun0
-              mtu: ${mtu.coerceIn(1280, 1500)}
-              multi-queue: false
-              ipv4: 198.18.0.1
-              ${if (enableIpv6) "ipv6: 'fd00::1'" else ""}
-            socks5:
-              port: $socksPort
-              address: 127.0.0.1
-              udp: 'udp'
-            misc:
-              task-stack-size: 81920
-              connect-timeout: 5000
-              read-write-timeout: 60000
-              log-level: warn
-        """.trimIndent()
-        file.writeText(content)
+        val lines = buildList {
+            add("tunnel:")
+            add("  name: tun0")
+            add("  mtu: ${mtu.coerceIn(1280, 1500)}")
+            add("  multi-queue: false")
+            add("  ipv4: 198.18.0.1")
+            if (enableIpv6) add("  ipv6: 'fd00::1'")
+            add("  icmp: 'off'")
+            add("socks5:")
+            add("  port: $socksPort")
+            add("  address: 127.0.0.1")
+            add("  udp: 'udp'")
+            add("misc:")
+            add("  task-stack-size: 81920")
+            add("  connect-timeout: 5000")
+            add("  read-write-timeout: 60000")
+            add("  log-level: warn")
+        }
+        file.writeText(lines.joinToString("\n"))
         return file
     }
 
@@ -362,9 +386,19 @@ class AvatarPingVpnService : VpnService() {
         statsJob = serviceScope.launch {
             while (isActive && tunnelStarted) {
                 delay(1000L)
-                val counters = VpnServiceDependencies.xrayEngine.queryTrafficCounters()
-                val currentUp = counters.outboundUplinkBytes
-                val currentDown = counters.outboundDownlinkBytes
+                val xrayCounters = VpnServiceDependencies.xrayEngine.queryTrafficCounters(activeOutboundTag)
+                var currentUp = xrayCounters.outboundUplinkBytes
+                var currentDown = xrayCounters.outboundDownlinkBytes
+
+                // Fallback to native hev-socks5-tunnel interface counters if Xray stats are unavailable.
+                if (currentUp == 0L && currentDown == 0L) {
+                    val tunStats = runCatching { TProxyService.TProxyGetStats() }.getOrNull()
+                    if (tunStats != null && tunStats.size >= 4) {
+                        currentUp = tunStats[1]
+                        currentDown = tunStats[3]
+                    }
+                }
+
                 val upSpeed = (currentUp - lastUplinkBytes).coerceAtLeast(0L)
                 val downSpeed = (currentDown - lastDownlinkBytes).coerceAtLeast(0L)
                 lastUplinkBytes = currentUp
@@ -456,7 +490,13 @@ class AvatarPingVpnService : VpnService() {
             Intent(this, AvatarPingVpnService::class.java).apply { action = ACTION_STOP },
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
         )
-        return VpnNotificationFactory.build(this, VpnStateMachine.status.value, launchIntent, stopIntent)
+        return VpnNotificationFactory.build(
+            context = this,
+            status = VpnStateMachine.status.value,
+            launchIntent = launchIntent,
+            disconnectActionIntent = stopIntent,
+            smallIconResId = VpnServiceDependencies.notificationIconResId
+        )
     }
 
     companion object {

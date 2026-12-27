@@ -28,5 +28,6 @@ class AvatarPingApp : Application() {
         VpnServiceDependencies.trafficRepository = trafficRepository
         VpnServiceDependencies.xrayEngine = xrayEngine
         VpnServiceDependencies.mainActivityClass = MainActivity::class.java
+        VpnServiceDependencies.notificationIconResId = R.drawable.ic_vpn_notification
     }
 }

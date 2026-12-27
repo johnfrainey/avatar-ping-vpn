@@ -41,8 +41,13 @@ echo "Initializing gomobile..."
 gomobile init
 
 cd "$BRIDGE_DIR"
+if [ -n "${XRAY_CORE_REF:-}" ]; then
+  echo "Pinning github.com/xtls/xray-core to ${XRAY_CORE_REF}..."
+  go get "github.com/xtls/xray-core@${XRAY_CORE_REF}"
+fi
 echo "Resolving Go modules (official XTLS/Xray-core)..."
 go mod tidy
+go vet ./...
 go test -v ./...
 
 echo "Compiling libxraybridge.aar for targets: $TARGETS (androidapi=$ANDROID_API)..."
