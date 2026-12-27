@@ -1,0 +1,6 @@
+{
+  "name": "AvatarPing — Native Android Xray-core VPN Client",
+  "description": "Complete native Android Kotlin & Jetpack Compose VPN client powered by Xray-core, hev-socks5-tunnel, Android VpnService, and GitHub Actions CI/CD.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

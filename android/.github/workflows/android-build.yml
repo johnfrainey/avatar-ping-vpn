@@ -1,0 +1,165 @@
+name: Build AvatarPing Android APK
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  JAVA_VERSION: "17"
+  GO_VERSION: "1.23.4"
+  NDK_VERSION: "27.2.12479018"
+  ANDROID_API: "24"
+  GRADLE_VERSION: "8.11.1"
+  HEVTUN_REF: "2.7.5"
+
+jobs:
+  build-native-and-apk:
+    name: Build Xray-core, hev-socks5-tunnel & Android APKs
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          submodules: recursive
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: ${{ env.JAVA_VERSION }}
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version: ${{ env.GO_VERSION }}
+          cache-dependency-path: native/xray-bridge/go.mod
+
+      - name: Set up Android SDK & NDK
+        uses: android-actions/setup-android@v3
+
+      - name: Install Android SDK platforms and NDK
+        run: |
+          sdkmanager --install \
+            "platform-tools" \
+            "platforms;android-35" \
+            "build-tools;35.0.0" \
+            "ndk;${{ env.NDK_VERSION }}"
+          echo "ANDROID_NDK_HOME=${ANDROID_SDK_ROOT}/ndk/${{ env.NDK_VERSION }}" >> "$GITHUB_ENV"
+
+      - name: Cache Go modules and gomobile toolchain
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/go/pkg/mod
+            ~/.cache/go-build
+          key: ${{ runner.os }}-go-xray-${{ hashFiles('native/xray-bridge/go.mod', 'native/xray-bridge/libxraybridge.go') }}
+          restore-keys: |
+            ${{ runner.os }}-go-xray-
+
+      - name: Cache compiled libxraybridge.aar
+        id: cache-xray-aar
+        uses: actions/cache@v4
+        with:
+          path: xray/libs/libxraybridge.aar
+          key: ${{ runner.os }}-libxraybridge-${{ env.ANDROID_API }}-${{ hashFiles('native/xray-bridge/go.mod', 'native/xray-bridge/libxraybridge.go', 'scripts/build-xray-aar.sh') }}
+
+      - name: Build official Xray-core AAR via gomobile
+        if: steps.cache-xray-aar.outputs.cache-hit != 'true'
+        run: |
+          chmod +x scripts/build-xray-aar.sh
+          ANDROID_API="${{ env.ANDROID_API }}" TARGETS="android/arm64,android/arm,android/amd64" ./scripts/build-xray-aar.sh
+
+      - name: Cache hev-socks5-tunnel native libraries
+        id: cache-hevtun
+        uses: actions/cache@v4
+        with:
+          path: vpn/src/main/jniLibs
+          key: ${{ runner.os }}-hevtun-${{ env.HEVTUN_REF }}-${{ env.NDK_VERSION }}-${{ env.ANDROID_API }}
+
+      - name: Build hev-socks5-tunnel native libraries via NDK
+        if: steps.cache-hevtun.outputs.cache-hit != 'true'
+        run: |
+          chmod +x scripts/build-hevtun.sh
+          HEVTUN_REF="${{ env.HEVTUN_REF }}" APP_PLATFORM="android-${{ env.ANDROID_API }}" ./scripts/build-hevtun.sh
+
+      - name: Verify native libraries for all required ABIs
+        run: |
+          chmod +x scripts/verify-native-libs.sh
+          ./scripts/verify-native-libs.sh
+
+      - name: Set up Gradle
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: ${{ env.GRADLE_VERSION }}
+
+      - name: Run unit tests across all modules
+        run: gradle testDebugUnitTest --stacktrace
+
+      - name: Upload unit test reports
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: unit-test-reports
+          path: "**/build/reports/tests/**"
+          if-no-files-found: ignore
+
+      - name: Build Debug APK
+        run: gradle :app:assembleDebug --stacktrace
+
+      - name: Upload Debug APK artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: AvatarPing-debug-apk
+          path: app/build/outputs/apk/debug/*.apk
+          retention-days: 30
+
+      - name: Check if release signing secrets are configured
+        id: signing
+        env:
+          KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: |
+          if [ -n "$KEYSTORE_BASE64" ] && [ -n "$KEYSTORE_PASSWORD" ] && [ -n "$KEY_ALIAS" ] && [ -n "$KEY_PASSWORD" ]; then
+            echo "configured=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "configured=false" >> "$GITHUB_OUTPUT"
+            echo "Release signing secrets not configured; skipping signed release APK."
+          fi
+
+      - name: Decode release keystore from GitHub Secrets
+        if: steps.signing.outputs.configured == 'true'
+        env:
+          KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+        run: |
+          echo "$KEYSTORE_BASE64" | base64 --decode > "${RUNNER_TEMP}/avatarping-release.jks"
+
+      - name: Build Signed Release APK
+        if: steps.signing.outputs.configured == 'true'
+        env:
+          AVATARPING_KEYSTORE_PATH: ${{ runner.temp }}/avatarping-release.jks
+          AVATARPING_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          AVATARPING_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          AVATARPING_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: gradle :app:assembleRelease --stacktrace
+
+      - name: Upload Signed Release APK artifact
+        if: steps.signing.outputs.configured == 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: AvatarPing-release-apk
+          path: app/build/outputs/apk/release/*.apk
+          retention-days: 90
+
+      - name: Clean temporary keystore
+        if: always() && steps.signing.outputs.configured == 'true'
+        run: rm -f "${RUNNER_TEMP}/avatarping-release.jks"

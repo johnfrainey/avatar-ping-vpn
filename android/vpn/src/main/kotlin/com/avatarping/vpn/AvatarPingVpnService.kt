@@ -1,0 +1,467 @@
+package com.avatarping.vpn
+
+import android.app.PendingIntent
+import android.content.Intent
+import android.content.pm.ServiceInfo
+import android.net.VpnService
+import android.os.Build
+import android.os.ParcelFileDescriptor
+import com.avatarping.config.XrayJsonBuilder
+import com.avatarping.core.model.LogLevel
+import com.avatarping.core.model.RoutingMode
+import com.avatarping.core.model.ServerProfile
+import com.avatarping.core.model.TrafficRecord
+import com.avatarping.core.model.TrafficSnapshot
+import com.avatarping.core.model.VpnError
+import com.avatarping.domain.repository.LogRepository
+import com.avatarping.domain.repository.ServerRepository
+import com.avatarping.domain.repository.SettingsRepository
+import com.avatarping.domain.repository.TrafficRepository
+import com.avatarping.xray.SocketProtectorCallback
+import com.avatarping.xray.XrayEngine
+import com.avatarping.xray.XrayEventCallback
+import hev.htproxy.TProxyService
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.isActive
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import java.io.File
+
+/**
+ * Production Android VpnService integrating official Xray-core (via libxraybridge.aar)
+ * and hev-socks5-tunnel (via libhev-socks5-tunnel.so).
+ *
+ * Host app wires dependencies through [VpnServiceDependencies.provider] in Application.onCreate().
+ */
+object VpnServiceDependencies {
+    lateinit var serverRepository: ServerRepository
+    lateinit var settingsRepository: SettingsRepository
+    lateinit var logRepository: LogRepository
+    lateinit var trafficRepository: TrafficRepository
+    lateinit var xrayEngine: XrayEngine
+    lateinit var mainActivityClass: Class<*>
+}
+
+class AvatarPingVpnService : VpnService() {
+    private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private var tunInterface: ParcelFileDescriptor? = null
+    private var statsJob: Job? = null
+    private var connectJob: Job? = null
+    private var networkMonitor: NetworkChangeMonitor? = null
+    private var tunnelStarted: Boolean = false
+    private var sessionStartTimeMs: Long = 0L
+    private var activeServer: ServerProfile? = null
+    private var lastUplinkBytes: Long = 0L
+    private var lastDownlinkBytes: Long = 0L
+
+    override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        when (intent?.action) {
+            ACTION_STOP -> {
+                serviceScope.launch { stopVpnInternal(stopServiceSelf = true) }
+                return START_NOT_STICKY
+            }
+            ACTION_START, null -> {
+                val requestedServerId = intent?.getStringExtra(EXTRA_SERVER_ID)
+                promoteToForeground()
+                connectJob?.cancel()
+                connectJob = serviceScope.launch { startVpnInternal(requestedServerId) }
+                return START_STICKY
+            }
+            else -> return START_NOT_STICKY
+        }
+    }
+
+    override fun onRevoke() {
+        serviceScope.launch {
+            VpnServiceDependencies.logRepository.log(
+                LogLevel.WARN,
+                "VpnService",
+                "VPN permission revoked by system"
+            )
+            stopVpnInternal(stopServiceSelf = true)
+        }
+        super.onRevoke()
+    }
+
+    override fun onDestroy() {
+        networkMonitor?.stop()
+        statsJob?.cancel()
+        connectJob?.cancel()
+        teardownTunnelAndCoreSync()
+        serviceScope.cancel()
+        super.onDestroy()
+    }
+
+    private suspend fun startVpnInternal(requestedServerId: String?) {
+        val deps = VpnServiceDependencies
+        val settings = deps.settingsRepository.getCurrentSettings()
+        val serverId = requestedServerId ?: settings.selectedServerId
+        val server = serverId?.let { deps.serverRepository.getServerById(it) }
+
+        if (server == null) {
+            failWithError(VpnError.NoServerSelected)
+            return
+        }
+
+        VpnStateMachine.transitionToConnecting(server.id, server.name, server.countryCode)
+        updateNotification()
+
+        if (!deps.xrayEngine.isNativeAvailable) {
+            deps.logRepository.log(
+                LogLevel.ERROR,
+                "XrayEngine",
+                "Native libxraybridge.aar is not bundled or failed to load"
+            )
+            failWithError(VpnError.NativeLibraryMissing)
+            return
+        }
+
+        if (!TProxyService.ensureLoaded()) {
+            deps.logRepository.log(
+                LogLevel.ERROR,
+                "TunBridge",
+                "Native libhev-socks5-tunnel.so failed to load"
+            )
+            failWithError(VpnError.NativeLibraryMissing)
+            return
+        }
+
+        // Stop any previous session before establishing a new tunnel.
+        teardownTunnelAndCoreSync()
+
+        // 1. Initialize Xray-core environment & asset directory.
+        val assetDir = File(filesDir, "xray-assets").absolutePath
+        deps.xrayEngine.initEnvironment(assetDir, xudpBaseKey = "").onFailure { err ->
+            failWithError(VpnError.EngineStartFailed(err.message ?: "initEnvironment failed"))
+            return
+        }
+
+        // 2. Bind VpnService.protect(fd) BEFORE starting Xray sockets to prevent routing loops.
+        deps.xrayEngine.registerSocketProtector(object : SocketProtectorCallback {
+            override fun protectSocket(fd: Int): Boolean = protect(fd)
+        }).onFailure { err ->
+            failWithError(VpnError.EngineStartFailed(err.message ?: "protect binding failed"))
+            return
+        }
+
+        // 3. Build & validate real Xray JSON config.
+        val configJson = XrayJsonBuilder.buildClientConfig(server, settings, includeLocalInbounds = true)
+        deps.xrayEngine.validateConfig(configJson).onFailure { err ->
+            failWithError(VpnError.ConfigInvalid(err.message ?: "validation failed"))
+            return
+        }
+
+        // 4. Start Xray-core engine.
+        val startResult = deps.xrayEngine.start(configJson, object : XrayEventCallback {
+            override fun onStateChanged(state: String, detail: String) {
+                serviceScope.launch {
+                    deps.logRepository.log(LogLevel.INFO, "XrayCore", "State: $state $detail".trim())
+                }
+            }
+
+            override fun onLog(level: String, message: String) {
+                val parsed = runCatching { LogLevel.valueOf(level.uppercase()) }.getOrDefault(LogLevel.INFO)
+                serviceScope.launch {
+                    deps.logRepository.log(parsed, "XrayCore", message)
+                }
+            }
+        })
+        if (startResult.isFailure) {
+            failWithError(
+                VpnError.EngineStartFailed(startResult.exceptionOrNull()?.message ?: "unknown error")
+            )
+            return
+        }
+
+        // 5. Establish Android VpnService TUN interface.
+        val pfd = establishTun(settings.mtu, settings.primaryDns, settings.secondaryDns, settings.enableIpv6, settings.routingMode, settings.selectedAppPackages)
+        if (pfd == null) {
+            deps.xrayEngine.stop()
+            deps.xrayEngine.clearSocketProtector()
+            failWithError(VpnError.TunEstablishFailed)
+            return
+        }
+        tunInterface = pfd
+
+        // 6. Start hev-socks5-tunnel to bridge TUN packets into Xray local SOCKS5 inbound.
+        val yamlFile = writeHevTunConfig(
+            socksPort = settings.socksPort,
+            mtu = settings.mtu,
+            enableIpv6 = settings.enableIpv6
+        )
+        runCatching {
+            TProxyService.TProxyStartService(yamlFile.absolutePath, pfd.fd)
+            tunnelStarted = true
+        }.onFailure { err ->
+            teardownTunnelAndCoreSync()
+            failWithError(VpnError.EngineStartFailed("hev-socks5-tunnel failed: ${err.message}"))
+            return
+        }
+
+        // 7. CRITICAL: Never emit CONNECTED until a real HTTPS probe succeeds through Xray-core.
+        val probeResult = deps.xrayEngine.measureActiveDelay(
+            targetUrl = settings.connectivityTestUrl,
+            timeoutMs = 8000L
+        )
+        if (probeResult.isFailure) {
+            val detail = probeResult.exceptionOrNull()?.message ?: "timeout"
+            deps.logRepository.log(
+                LogLevel.ERROR,
+                "ConnectivityProbe",
+                "Real probe failed: $detail"
+            )
+            teardownTunnelAndCoreSync()
+            failWithError(VpnError.ConnectivityCheckFailed(detail))
+            return
+        }
+
+        val rttMs = probeResult.getOrThrow().toInt()
+        activeServer = server
+        sessionStartTimeMs = System.currentTimeMillis()
+        lastUplinkBytes = 0L
+        lastDownlinkBytes = 0L
+
+        deps.serverRepository.updateLatency(server.id, rttMs)
+        VpnStateMachine.transitionToConnected(rttMs, deps.xrayEngine.coreVersion)
+        deps.logRepository.log(
+            LogLevel.INFO,
+            "VpnService",
+            "Connected to '${server.name}' (Xray ${deps.xrayEngine.coreVersion}, RTT ${rttMs}ms)"
+        )
+        updateNotification()
+
+        startTrafficPolling()
+        startNetworkMonitor(settings.autoReconnect)
+    }
+
+    private suspend fun stopVpnInternal(stopServiceSelf: Boolean) {
+        VpnStateMachine.transitionToDisconnecting()
+        updateNotification()
+
+        statsJob?.cancel()
+        statsJob = null
+        networkMonitor?.stop()
+        networkMonitor = null
+
+        val server = activeServer
+        val snapshot = VpnStateMachine.status.value.traffic
+        if (server != null && snapshot.sessionDurationSec > 0L) {
+            VpnServiceDependencies.trafficRepository.recordSession(
+                TrafficRecord(
+                    timestamp = System.currentTimeMillis(),
+                    serverId = server.id,
+                    serverName = server.name,
+                    uploadedBytes = snapshot.sessionUploadedBytes,
+                    downloadedBytes = snapshot.sessionDownloadedBytes,
+                    durationSec = snapshot.sessionDurationSec
+                )
+            )
+        }
+        activeServer = null
+
+        teardownTunnelAndCoreSync()
+        VpnStateMachine.transitionToDisconnected()
+
+        if (stopServiceSelf) {
+            withContext(Dispatchers.Main) {
+                stopForeground(STOP_FOREGROUND_REMOVE)
+                stopSelf()
+            }
+        }
+    }
+
+    private suspend fun failWithError(error: VpnError) {
+        teardownTunnelAndCoreSync()
+        VpnStateMachine.transitionToError(error)
+        updateNotification()
+        VpnServiceDependencies.logRepository.log(LogLevel.ERROR, "VpnService", error.englishMessage)
+        withContext(Dispatchers.Main) {
+            stopForeground(STOP_FOREGROUND_DETACH)
+            stopSelf()
+        }
+    }
+
+    private fun establishTun(
+        mtu: Int,
+        primaryDns: String,
+        secondaryDns: String,
+        enableIpv6: Boolean,
+        routingMode: RoutingMode,
+        selectedPackages: Set<String>
+    ): ParcelFileDescriptor? {
+        val builder = Builder()
+            .setSession("AvatarPing")
+            .setMtu(mtu.coerceIn(1280, 1500))
+            .addAddress("198.18.0.1", 30)
+            .addRoute("0.0.0.0", 0)
+            .addDnsServer(primaryDns.ifBlank { "1.1.1.1" })
+
+        if (secondaryDns.isNotBlank() && secondaryDns != primaryDns) {
+            builder.addDnsServer(secondaryDns)
+        }
+
+        if (enableIpv6) {
+            builder.addAddress("fd00::1", 126)
+            builder.addRoute("::", 0)
+        }
+
+        // Always exclude our own package so Xray outbound sockets never loop back.
+        runCatching { builder.addDisallowedApplication(packageName) }
+
+        when (routingMode) {
+            RoutingMode.GLOBAL -> Unit
+            RoutingMode.BYPASS_SELECTED -> {
+                selectedPackages.forEach { pkg ->
+                    if (pkg != packageName) runCatching { builder.addDisallowedApplication(pkg) }
+                }
+            }
+            RoutingMode.ONLY_SELECTED -> {
+                selectedPackages.forEach { pkg ->
+                    if (pkg != packageName) runCatching { builder.addAllowedApplication(pkg) }
+                }
+            }
+        }
+
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            builder.setMetered(false)
+        }
+
+        return runCatching { builder.establish() }.getOrNull()
+    }
+
+    private fun writeHevTunConfig(socksPort: Int, mtu: Int, enableIpv6: Boolean): File {
+        val file = File(cacheDir, "hevtun.yml")
+        val content = """
+            tunnel:
+              name: tun0
+              mtu: ${mtu.coerceIn(1280, 1500)}
+              multi-queue: false
+              ipv4: 198.18.0.1
+              ${if (enableIpv6) "ipv6: 'fd00::1'" else ""}
+            socks5:
+              port: $socksPort
+              address: 127.0.0.1
+              udp: 'udp'
+            misc:
+              task-stack-size: 81920
+              connect-timeout: 5000
+              read-write-timeout: 60000
+              log-level: warn
+        """.trimIndent()
+        file.writeText(content)
+        return file
+    }
+
+    private fun startTrafficPolling() {
+        statsJob?.cancel()
+        statsJob = serviceScope.launch {
+            while (isActive && tunnelStarted) {
+                delay(1000L)
+                val counters = VpnServiceDependencies.xrayEngine.queryTrafficCounters()
+                val currentUp = counters.outboundUplinkBytes
+                val currentDown = counters.outboundDownlinkBytes
+                val upSpeed = (currentUp - lastUplinkBytes).coerceAtLeast(0L)
+                val downSpeed = (currentDown - lastDownlinkBytes).coerceAtLeast(0L)
+                lastUplinkBytes = currentUp
+                lastDownlinkBytes = currentDown
+                val durationSec = ((System.currentTimeMillis() - sessionStartTimeMs) / 1000L).coerceAtLeast(0L)
+
+                VpnStateMachine.updateTraffic(
+                    TrafficSnapshot(
+                        uploadBytesPerSec = upSpeed,
+                        downloadBytesPerSec = downSpeed,
+                        sessionUploadedBytes = currentUp,
+                        sessionDownloadedBytes = currentDown,
+                        sessionDurationSec = durationSec
+                    )
+                )
+                updateNotification()
+            }
+        }
+    }
+
+    private fun startNetworkMonitor(autoReconnect: Boolean) {
+        networkMonitor?.stop()
+        networkMonitor = NetworkChangeMonitor(this) {
+            if (!autoReconnect) return@NetworkChangeMonitor
+            serviceScope.launch {
+                val active = activeServer ?: return@launch
+                VpnServiceDependencies.logRepository.log(
+                    LogLevel.INFO,
+                    "Network",
+                    "Underlying network changed; verifying tunnel reachability"
+                )
+                val settings = VpnServiceDependencies.settingsRepository.getCurrentSettings()
+                val check = VpnServiceDependencies.xrayEngine.measureActiveDelay(
+                    settings.connectivityTestUrl,
+                    timeoutMs = 5000L
+                )
+                if (check.isFailure) {
+                    VpnServiceDependencies.logRepository.log(
+                        LogLevel.WARN,
+                        "Network",
+                        "Tunnel probe failed after network switch; restarting tunnel"
+                    )
+                    startVpnInternal(active.id)
+                }
+            }
+        }.also { it.start() }
+    }
+
+    @Synchronized
+    private fun teardownTunnelAndCoreSync() {
+        if (tunnelStarted) {
+            runCatching { TProxyService.TProxyStopService() }
+            tunnelStarted = false
+        }
+        runCatching { tunInterface?.close() }
+        tunInterface = null
+        runCatching { VpnServiceDependencies.xrayEngine.stop() }
+        runCatching { VpnServiceDependencies.xrayEngine.clearSocketProtector() }
+    }
+
+    private fun promoteToForeground() {
+        val notification = buildNotification()
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+            startForeground(
+                VpnNotificationFactory.NOTIFICATION_ID,
+                notification,
+                ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE
+            )
+        } else {
+            startForeground(VpnNotificationFactory.NOTIFICATION_ID, notification)
+        }
+    }
+
+    private fun updateNotification() {
+        val manager = getSystemService(NOTIFICATION_SERVICE) as android.app.NotificationManager
+        manager.notify(VpnNotificationFactory.NOTIFICATION_ID, buildNotification())
+    }
+
+    private fun buildNotification(): android.app.Notification {
+        val launchIntent = PendingIntent.getActivity(
+            this,
+            100,
+            Intent(this, VpnServiceDependencies.mainActivityClass),
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+        )
+        val stopIntent = PendingIntent.getService(
+            this,
+            101,
+            Intent(this, AvatarPingVpnService::class.java).apply { action = ACTION_STOP },
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+        )
+        return VpnNotificationFactory.build(this, VpnStateMachine.status.value, launchIntent, stopIntent)
+    }
+
+    companion object {
+        const val ACTION_START = "com.avatarping.vpn.ACTION_START"
+        const val ACTION_STOP = "com.avatarping.vpn.ACTION_STOP"
+        const val EXTRA_SERVER_ID = "extra_server_id"
+    }
+}
