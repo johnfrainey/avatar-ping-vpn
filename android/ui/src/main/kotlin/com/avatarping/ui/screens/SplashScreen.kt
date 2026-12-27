@@ -40,7 +40,11 @@ fun SplashScreen(
             .fillMaxSize()
             .background(
                 Brush.verticalGradient(
-                    listOf(AvatarPingColors.DeepNavy, Color(0xFF0B1328UL), AvatarPingColors.DeepNavy)
+                    listOf(
+                        AvatarPingColors.DeepNavy,
+                        Color(red = 11f / 255f, green = 19f / 255f, blue = 40f / 255f),
+                        AvatarPingColors.DeepNavy
+                    )
                 )
             ),
         horizontalAlignment = Alignment.CenterHorizontally,
