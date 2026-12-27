@@ -28,17 +28,17 @@ jobs:
         with:
           distribution: temurin
           java-version: "17"
-          
+
       - name: Setup Android SDK
         uses: android-actions/setup-android@v3
         with:
           packages: |
             platform-tools
-            
+
       - name: Go
         uses: actions/setup-go@v5
         with:
-          go-version: "1.23.4"
+          go-version: "1.25.5"
           cache-dependency-path: android/native/xray-bridge/go.mod
 
       - name: Install SDK and NDK
