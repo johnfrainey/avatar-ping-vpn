@@ -16,7 +16,7 @@ OUT_DIR="$ROOT_DIR/xray/libs"
 OUT_AAR="$OUT_DIR/libxraybridge.aar"
 ANDROID_API="${ANDROID_API:-24}"
 TARGETS="${TARGETS:-android/arm64,android/arm,android/amd64}"
-GOMOBILE_VERSION="v0.0.0-20250813145510-f12310a0cfd9"
+GOMOBILE_VERSION="v0.0.0-20250606033058-a2a15c67f36f"
 
 mkdir -p "$OUT_DIR"
 
@@ -48,6 +48,7 @@ if [ -n "${XRAY_CORE_REF:-}" ]; then
 fi
 echo "Resolving Go modules (official XTLS/Xray-core)..."
 go mod download
+go mod download golang.org/x/mobile
 go vet ./...
 go test -v ./...
 
