@@ -28,7 +28,13 @@ jobs:
         with:
           distribution: temurin
           java-version: "17"
-
+          
+      - name: Setup Android SDK
+        uses: android-actions/setup-android@v3
+        with:
+          packages: |
+            platform-tools
+            
       - name: Go
         uses: actions/setup-go@v5
         with:
