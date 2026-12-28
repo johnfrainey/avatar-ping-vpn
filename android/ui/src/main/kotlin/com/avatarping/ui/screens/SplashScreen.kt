@@ -26,6 +26,12 @@ import androidx.compose.ui.unit.sp
 import com.avatarping.ui.theme.AvatarPingColors
 import kotlinx.coroutines.delay
 
+internal val splashGradientColors = listOf(
+    AvatarPingColors.DeepNavy,
+    AvatarPingColors.SurfaceDark,
+    AvatarPingColors.DeepNavy
+)
+
 @Composable
 fun SplashScreen(
     @DrawableRes logoResId: Int,
@@ -38,15 +44,7 @@ fun SplashScreen(
     Column(
         modifier = Modifier
             .fillMaxSize()
-            .background(
-                Brush.verticalGradient(
-                    listOf(
-                        AvatarPingColors.DeepNavy,
-                        AvatarPingColors.SurfaceDark,
-                        AvatarPingColors.DeepNavy
-                    )
-                )
-            ),
+            .background(Brush.verticalGradient(splashGradientColors)),
         horizontalAlignment = Alignment.CenterHorizontally,
         verticalArrangement = Arrangement.Center
     ) {
@@ -54,9 +52,7 @@ fun SplashScreen(
             painter = painterResource(id = logoResId),
             contentDescription = "AvatarPing Logo",
             contentScale = ContentScale.Crop,
-            modifier = Modifier
-                .size(164.dp)
-                .clip(CircleShape)
+            modifier = Modifier.size(164.dp).clip(CircleShape)
         )
         Spacer(modifier = Modifier.height(24.dp))
         Text(
