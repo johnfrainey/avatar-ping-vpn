@@ -47,6 +47,9 @@ if [ -n "${XRAY_CORE_REF:-}" ]; then
 fi
 echo "Resolving Go modules (official XTLS/Xray-core)..."
 go mod tidy
+# gomobile's gobind imports this generator package, which isn't used by the bridge
+# itself and is therefore removed by go mod tidy.
+go get golang.org/x/mobile@v0.0.0-20250813145510-f12310a0cfd9
 go vet ./...
 go test -v ./...
 
