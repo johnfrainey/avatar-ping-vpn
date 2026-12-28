@@ -24,7 +24,7 @@ android {
 dependencies {
     api(project(":core"))
     api(project(":config"))
-    // Genuine Xray-core Android Archive compiled by scripts/build-xray-aar.sh
-    api(files("libs/libxraybridge.aar"))
+    // The local AAR is packaged directly into the app; do not re-export it from this AAR module.
+    compileOnly(files("libs/libxraybridge.aar"))
     testImplementation(libs.junit)
 }
