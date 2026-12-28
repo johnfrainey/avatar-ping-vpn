@@ -5,7 +5,7 @@ set -euo pipefail
 # Targets: arm64-v8a, armeabi-v7a, x86_64 (Android API 24+).
 #
 # Requirements:
-#   - Go 1.23+
+#   - Go 1.24+
 #   - ANDROID_HOME / ANDROID_SDK_ROOT
 #   - ANDROID_NDK_HOME (r26b/r27 recommended)
 #   - gomobile (installed automatically if missing)
@@ -31,8 +31,8 @@ fi
 
 if ! command -v gomobile >/dev/null 2>&1; then
   echo "Installing gomobile and gobind..."
-  go install golang.org/x/mobile/cmd/gomobile@latest
-  go install golang.org/x/mobile/cmd/gobind@latest
+  go install golang.org/x/mobile/cmd/gomobile@v0.0.0-20250813145510-f12310a0cfd9
+  go install golang.org/x/mobile/cmd/gobind@v0.0.0-20250813145510-f12310a0cfd9
 fi
 
 export PATH="$(go env GOPATH)/bin:$PATH"
