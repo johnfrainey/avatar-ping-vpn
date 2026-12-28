@@ -91,6 +91,7 @@ dependencies {
     implementation(project(":subscription"))
     implementation(project(":data"))
     implementation(project(":xray"))
+    implementation(files("../xray/libs/libxraybridge.aar"))
     implementation(project(":vpn"))
     implementation(project(":ui"))
 
