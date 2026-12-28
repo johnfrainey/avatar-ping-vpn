@@ -28,6 +28,8 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
@@ -119,7 +121,16 @@ class AvatarPingVpnService : VpnService() {
         super.onDestroy()
     }
 
-    private suspend fun startVpnInternal(requestedServerId: String?) {
+    private class RecoveryFailure : Exception()
+
+    private suspend fun startVpnInternal(requestedServerId: String?, recovering: Boolean = false) {
+        suspend fun failStart(error: VpnError) {
+            if (recovering) {
+                teardownTunnelAndCoreSync()
+                throw RecoveryFailure()
+            }
+            failWithError(error)
+        }
         statsJob?.cancel()
         statsJob = null
         networkMonitor?.stop()
@@ -133,7 +144,7 @@ class AvatarPingVpnService : VpnService() {
         val server = serverId?.let { deps.serverRepository.getServerById(it) }
 
         if (server == null) {
-            failWithError(VpnError.NoServerSelected)
+            failStart(VpnError.NoServerSelected)
             return
         }
 
@@ -146,7 +157,7 @@ class AvatarPingVpnService : VpnService() {
                 "XrayEngine",
                 "Native libxraybridge.aar is not bundled or failed to load"
             )
-            failWithError(VpnError.NativeLibraryMissing)
+            failStart(VpnError.NativeLibraryMissing)
             return
         }
 
@@ -156,7 +167,7 @@ class AvatarPingVpnService : VpnService() {
                 "TunBridge",
                 "Native libhev-socks5-tunnel.so failed to load"
             )
-            failWithError(VpnError.NativeLibraryMissing)
+            failStart(VpnError.NativeLibraryMissing)
             return
         }
 
@@ -167,7 +178,7 @@ class AvatarPingVpnService : VpnService() {
             // 1. Initialize Xray-core environment & asset directory.
             val assetDir = File(filesDir, "xray-assets").absolutePath
             deps.xrayEngine.initEnvironment(assetDir, xudpBaseKey = "").onFailure { err ->
-                failWithError(VpnError.EngineStartFailed(err.message ?: "initEnvironment failed"))
+                failStart(VpnError.EngineStartFailed(err.message ?: "initEnvironment failed"))
                 return
             }
 
@@ -175,7 +186,7 @@ class AvatarPingVpnService : VpnService() {
             deps.xrayEngine.registerSocketProtector(object : SocketProtectorCallback {
                 override fun protectSocket(fd: Int): Boolean = protect(fd)
             }).onFailure { err ->
-                failWithError(VpnError.EngineStartFailed(err.message ?: "protect binding failed"))
+                failStart(VpnError.EngineStartFailed(err.message ?: "protect binding failed"))
                 return
             }
 
@@ -188,7 +199,7 @@ class AvatarPingVpnService : VpnService() {
             activeOutboundTag = built.primaryOutboundTag
 
             deps.xrayEngine.validateConfig(built.configJson).onFailure { err ->
-                failWithError(VpnError.ConfigInvalid(err.message ?: "validation failed"))
+                failStart(VpnError.ConfigInvalid(err.message ?: "validation failed"))
                 return
             }
 
@@ -208,7 +219,7 @@ class AvatarPingVpnService : VpnService() {
                 }
             })
             if (startResult.isFailure) {
-                failWithError(
+                failStart(
                     VpnError.EngineStartFailed(startResult.exceptionOrNull()?.message ?: "unknown error")
                 )
                 return
@@ -224,7 +235,7 @@ class AvatarPingVpnService : VpnService() {
                 selectedPackages = settings.selectedAppPackages
             )
             if (pfd == null) {
-                failWithError(VpnError.TunEstablishFailed)
+                failStart(VpnError.TunEstablishFailed)
                 return
             }
             tunInterface = pfd
@@ -239,7 +250,7 @@ class AvatarPingVpnService : VpnService() {
                 TProxyService.TProxyStartService(yamlFile.absolutePath, pfd.fd)
                 tunnelStarted = true
             }.onFailure { err ->
-                failWithError(VpnError.EngineStartFailed("hev-socks5-tunnel failed: ${err.message}"))
+                failStart(VpnError.EngineStartFailed("hev-socks5-tunnel failed: ${err.message}"))
                 return
             }
 
@@ -248,6 +259,7 @@ class AvatarPingVpnService : VpnService() {
                 targetUrl = settings.connectivityTestUrl,
                 timeoutMs = 8000L
             )
+            currentCoroutineContext().ensureActive()
             if (probeResult.isFailure) {
                 val detail = probeResult.exceptionOrNull()?.message ?: "timeout"
                 deps.logRepository.log(
@@ -255,7 +267,7 @@ class AvatarPingVpnService : VpnService() {
                     "ConnectivityProbe",
                     "Real probe failed: $detail"
                 )
-                failWithError(VpnError.ConnectivityCheckFailed(detail))
+                failStart(VpnError.ConnectivityCheckFailed(detail))
                 return
             }
 
@@ -513,8 +525,24 @@ class AvatarPingVpnService : VpnService() {
         healthCheckJob?.cancel()
         healthCheckJob = null
         connectJob = serviceScope.launch {
-            VpnServiceDependencies.logRepository.log(LogLevel.WARN, "Network", "$reason; restarting tunnel")
-            startVpnInternal(serverId)
+            var retryDelay = RECONNECT_INITIAL_DELAY_MS
+            while (isActive) {
+                try {
+                    VpnServiceDependencies.logRepository.log(LogLevel.WARN, "Network", "$reason; restarting tunnel")
+                    startVpnInternal(serverId, recovering = true)
+                    return@launch
+                } catch (cancelled: CancellationException) {
+                    throw cancelled
+                } catch (failure: Exception) {
+                    teardownTunnelAndCoreSync()
+                    VpnServiceDependencies.logRepository.log(
+                        LogLevel.WARN, "Network",
+                        "Reconnect failed; retrying in ${retryDelay / 1000}s"
+                    )
+                }
+                delay(retryDelay)
+                retryDelay = (retryDelay * 2).coerceAtMost(RECONNECT_MAX_DELAY_MS)
+            }
         }
     }
 
@@ -576,6 +604,9 @@ class AvatarPingVpnService : VpnService() {
         const val EXTRA_SERVER_ID = "extra_server_id"
         private const val HEALTH_CHECK_INTERVAL_MS = 30_000L
         private const val HEALTH_CHECK_TIMEOUT_MS = 8_000L
-        private const val HEALTH_CHECK_FAILURE_LIMIT = 2
+        private const val HEALTH_CHECK_FAILURE_LIMIT = 4
+        private const val RECONNECT_INITIAL_DELAY_MS = 2_000L
+        private const val RECONNECT_MAX_DELAY_MS = 60_000L
     }
 }
+
