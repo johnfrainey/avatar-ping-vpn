@@ -1,30 +1,30 @@
 # AvatarPing
 
-کلاینت بومی اندروید برای اتصال به سرورهای پراکسی و VPN مبتنی بر Xray-core. AvatarPing با استفاده از سرویس VPN اندروید، ترافیک دستگاه را از پیکربندی سرور انتخاب‌شده عبور می‌دهد.
+A native Android client for Xray-core based proxy and VPN servers. AvatarPing uses Android's VPN service to route device traffic through the selected server configuration.
 
-[دانلود آخرین نسخه APK](https://github.com/johnfrainey/avatar-ping-vpn/releases/latest) · [گزارش مشکل](https://github.com/johnfrainey/avatar-ping-vpn/issues)
+[Download the latest APK](https://github.com/johnfrainey/avatar-ping-vpn/releases/latest) · [Report an issue](https://github.com/johnfrainey/avatar-ping-vpn/issues)
 
-## امکانات
+## Features
 
-- پشتیبانی از پیکربندی‌های VLESS، VMess، Trojan، Shadowsocks، SOCKS و HTTP
-- افزودن سرور و همگام‌سازی اشتراک
-- نمایش وضعیت اتصال، سرعت و مصرف ترافیک
-- اتصال مجدد خودکار، در صورت فعال بودن در تنظیمات
-- انتخاب برنامه‌های مشمول یا مستثنا از VPN
-- رابط فارسی و انگلیسی و گزارش‌های اتصال
+- Supports VLESS, VMess, Trojan, Shadowsocks, SOCKS and HTTP configurations
+- Add servers and sync subscriptions
+- View connection status, speed and traffic usage
+- Automatic reconnection when enabled in settings
+- Include or exclude individual apps from VPN routing
+- English and Persian interface with connection logs
 
-## نصب و اتصال
+## Install and connect
 
-1. از [بخش Releases](https://github.com/johnfrainey/avatar-ping-vpn/releases/latest) فایل `app-release.apk` را دانلود و نصب کنید. حداقل نسخه اندروید ۷ است.
-2. برنامه را باز کنید و پیکربندی یا لینک اشتراک معتبر خود را اضافه کنید.
-3. سرور را انتخاب کرده و دکمه اتصال را بزنید. درخواست مجوز VPN اندروید را تأیید کنید.
-4. اگر اتصال قطع شد، بخش گزارش‌ها را بررسی کنید. هنگام گزارش مشکل، نسخه اندروید، نسخه برنامه و پیام‌های مرتبط را همراه با حذف اطلاعات حساس ارسال کنید.
+1. Download and install `app-release.apk` from the [latest release](https://github.com/johnfrainey/avatar-ping-vpn/releases/latest). Android 7 or newer is required.
+2. Open the app and add a valid configuration or subscription URL.
+3. Select a server and tap Connect. Approve Android's VPN permission prompt.
+4. If the connection drops, check the Logs screen. When reporting an issue, include your Android and app versions and relevant log messages with sensitive information removed.
 
-برای استفاده به سرور یا اشتراک معتبر نیاز دارید. پایداری اتصال به شبکه و سرور نیز وابسته است.
+A valid server or subscription is required. Connection stability also depends on the network and server.
 
-## ساخت از سورس
+## Build from source
 
-کد اندروید در پوشه [android](android/) قرار دارد. برای ساخت محلی به JDK 17، Gradle، Android SDK و NDK و Go نیاز است. اسکریپت‌های ساخت هسته‌های بومی و بررسی کتابخانه‌ها در `android/scripts` هستند.
+The Android project is in [android](android/). Local builds require JDK 17, Gradle, Android SDK and NDK, and Go. Native build and verification scripts are in `android/scripts`.
 
 ```bash
 cd android
@@ -35,16 +35,16 @@ gradle testDebugUnitTest
 gradle assembleDebug
 ```
 
-برای ساخت خودکار، گردش کار [AvatarPing Android Build](.github/workflows/android-build.yml) را در بخش Actions ببینید. انتشار نسخه امضاشده به تنظیم کلیدهای امضای مخزن نیاز دارد.
+For automated builds, see [AvatarPing Android Build](.github/workflows/android-build.yml) under Actions. Publishing signed releases requires the repository's signing secrets to be configured.
 
-## ساختار پروژه
+## Project structure
 
-- `android/app` و `android/ui` — برنامه و رابط Jetpack Compose
-- `android/config` و `android/subscription` — پردازش پیکربندی و اشتراک
-- `android/vpn` و `android/xray` — سرویس VPN و ارتباط با هسته
-- `android/core`، `android/domain` و `android/data` — مدل‌ها، قراردادها و ذخیره‌سازی
-- `android/native` — پل بومی Xray و ابزارهای ساخت
+- `android/app` and `android/ui` — application and Jetpack Compose interface
+- `android/config` and `android/subscription` — configuration and subscription processing
+- `android/vpn` and `android/xray` — VPN service and core integration
+- `android/core`, `android/domain` and `android/data` — models, interfaces and storage
+- `android/native` — native Xray bridge and build tools
 
-## فناوری‌ها
+## Technologies
 
-Kotlin، Jetpack Compose، Android VpnService، [Xray-core](https://github.com/XTLS/Xray-core) و [hev-socks5-tunnel](https://github.com/heiher/hev-socks5-tunnel).
+Kotlin, Jetpack Compose, Android VpnService, [Xray-core](https://github.com/XTLS/Xray-core) and [hev-socks5-tunnel](https://github.com/heiher/hev-socks5-tunnel).
