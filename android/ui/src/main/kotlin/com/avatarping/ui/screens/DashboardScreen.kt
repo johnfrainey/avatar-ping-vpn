@@ -66,7 +66,10 @@ fun DashboardScreen(
     language: AppLanguage,
     onToggleConnection: () -> Unit,
     onOpenServers: () -> Unit,
-    onOpenLogs: () -> Unit
+    onOpenLogs: () -> Unit,
+    appUpdateAvailable: Boolean = false,
+    latestAppVersion: String? = null,
+    onOpenAppUpdate: () -> Unit = {}
 ) {
     val isFa = language == AppLanguage.PERSIAN
     val scroll = rememberScrollState()
@@ -133,6 +136,28 @@ fun DashboardScreen(
                     text = "Xray ${status.coreVersion}",
                     style = MaterialTheme.typography.labelSmall,
                     color = AvatarPingColors.TextSecondary
+                )
+            }
+        }
+
+        if (appUpdateAvailable && !latestAppVersion.isNullOrBlank()) {
+            Spacer(modifier = Modifier.height(16.dp))
+            Card(
+                colors = CardDefaults.cardColors(containerColor = AvatarPingColors.SurfaceDark),
+                border = BorderStroke(1.dp, AvatarPingColors.ElectricBlue.copy(alpha = 0.6f)),
+                shape = RoundedCornerShape(14.dp),
+                modifier = Modifier.fillMaxWidth().clickable(onClick = onOpenAppUpdate)
+            ) {
+                Text(
+                    text = if (isFa) {
+                        "نسخه جدید $latestAppVersion منتشر شده است؛ برای دریافت بزنید."
+                    } else {
+                        "Version $latestAppVersion is available. Tap to update."
+                    },
+                    color = AvatarPingColors.ElectricBlue,
+                    style = MaterialTheme.typography.bodyMedium,
+                    fontWeight = FontWeight.SemiBold,
+                    modifier = Modifier.padding(14.dp)
                 )
             }
         }

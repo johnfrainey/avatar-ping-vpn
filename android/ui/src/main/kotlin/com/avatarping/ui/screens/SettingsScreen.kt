@@ -79,7 +79,7 @@ fun SettingsScreen(
         ToggleRow(if (isFa) "اتصال خودکار" else "Auto-connect", settings.autoConnect) { v ->
             onUpdateSettings { it.copy(autoConnect = v) }
         }
-        ToggleRow(if (isFa) "اتصال مجدد هنگام تغییر شبکه" else "Auto-reconnect on network change", settings.autoReconnect) { v ->
+        ToggleRow(if (isFa) "اتصال مجدد پس از اختلال اتصال" else "Auto-reconnect after connection loss", settings.autoReconnect) { v ->
             onUpdateSettings { it.copy(autoReconnect = v) }
         }
         ToggleRow(if (isFa) "شروع هنگام روشن شدن دستگاه" else "Start on Boot", settings.startOnBoot) { v ->

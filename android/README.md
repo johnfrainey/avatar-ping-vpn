@@ -75,6 +75,9 @@ Push the contents of this `android/` directory to the root of your GitHub reposi
 ## Security & Honest Connectivity Guarantees
 
 - **No fake "Connected" state:** `AvatarPingVpnService` runs a real HTTPS probe through the active Xray-core outbound (`measureActiveDelay`) **after** TUN and `hev-socks5-tunnel` start, and transitions to `CONNECTED` only if the probe succeeds.
+- **Connection recovery:** When Auto-reconnect is enabled, the service checks the tunnel every 30 seconds and restarts it after two consecutive failed probes; it also checks reachability after an underlying network change.
+- **Subscription details:** The subscriptions screen displays remaining quota and days until expiry when the provider supplies `Subscription-Userinfo` metadata.
+- **In-app updates:** The app checks the latest GitHub release and links to its release APK when a newer version is published.
 - **No traffic loops:** Every outbound socket from Xray-core calls `VpnService.protect(fd)` via `internet.RegisterDialerController` and `RegisterListenerController`, plus `addDisallowedApplication(packageName)`.
 - **No secrets in logs:** `LogRedactor` strips UUIDs, passwords, REALITY keys, shortIds, bearer tokens, and query secrets before writing logs.
 - **Encrypted at rest:** Room stores serialized server configs and subscription URLs encrypted with AES-256-GCM via `AndroidKeystoreCipher`. Cloud backup is disabled (`allowBackup="false"`).

@@ -21,12 +21,14 @@ import com.avatarping.domain.repository.ServerRepository
 import com.avatarping.domain.repository.SettingsRepository
 import com.avatarping.domain.repository.SubscriptionRepository
 import com.avatarping.domain.repository.TrafficRepository
+import com.avatarping.vpn.BuildConfig
 import com.avatarping.vpn.AvatarPingVpnService
 import com.avatarping.vpn.VpnRuntimeStatus
 import com.avatarping.vpn.VpnStateMachine
 import com.avatarping.xray.XrayEngine
 import dagger.hilt.android.lifecycle.HiltViewModel
 import dagger.hilt.android.qualifiers.ApplicationContext
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
@@ -34,7 +36,19 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
+import org.json.JSONObject
+import java.io.IOException
+import java.net.HttpURLConnection
+import java.net.URL
 import javax.inject.Inject
+
+data class AppUpdateStatus(
+    val isChecking: Boolean = false,
+    val latestVersion: String? = null,
+    val downloadUrl: String? = null,
+    val updateAvailable: Boolean = false,
+    val error: String? = null
+)
 
 @HiltViewModel
 class MainViewModel @Inject constructor(
@@ -67,8 +81,71 @@ class MainViewModel @Inject constructor(
     private val _testingServerIds = MutableStateFlow<Set<String>>(emptySet())
     val testingServerIds: StateFlow<Set<String>> = _testingServerIds.asStateFlow()
 
+    private val _appUpdateStatus = MutableStateFlow(AppUpdateStatus())
+    val appUpdateStatus: StateFlow<AppUpdateStatus> = _appUpdateStatus.asStateFlow()
+
     val coreVersion: String
         get() = xrayEngine.coreVersion
+
+    init {
+        checkForUpdates()
+    }
+
+    fun checkForUpdates() {
+        if (_appUpdateStatus.value.isChecking) return
+        _appUpdateStatus.value = _appUpdateStatus.value.copy(isChecking = true, error = null)
+        viewModelScope.launch(Dispatchers.IO) {
+            try {
+                val connection = URL(LATEST_RELEASE_API).openConnection() as HttpURLConnection
+                val release = try {
+                    connection.connectTimeout = 10_000
+                    connection.readTimeout = 10_000
+                    connection.setRequestProperty("Accept", "application/vnd.github+json")
+                    connection.setRequestProperty("User-Agent", "AvatarPing-Android")
+                    if (connection.responseCode !in 200..299) {
+                        throw IOException("GitHub release lookup failed (HTTP ${connection.responseCode})")
+                    }
+
+                    val json = connection.inputStream.bufferedReader(Charsets.UTF_8).use { it.readText() }
+                    val releaseJson = JSONObject(json)
+                    val latestVersion = releaseJson.optString("tag_name").removePrefix("v")
+                    if (latestVersion.isBlank()) throw IOException("Latest GitHub release has no version tag.")
+                    val releasePage = releaseJson.optString("html_url")
+                        .takeIf { it.startsWith("https://", ignoreCase = true) }
+                        ?: throw IOException("Latest GitHub release has no valid release URL.")
+                    val assets = releaseJson.optJSONArray("assets")
+                    val apkAssets = (0 until (assets?.length() ?: 0)).mapNotNull { index ->
+                        assets?.optJSONObject(index)?.let { asset ->
+                            asset.optString("name") to asset.optString("browser_download_url")
+                        }
+                    }.filter { (name, url) ->
+                        name.endsWith(".apk", ignoreCase = true) &&
+                            url.startsWith("https://", ignoreCase = true)
+                    }
+                    val apk = apkAssets.firstOrNull { (name, _) -> name.equals("app-release.apk", true) }
+                        ?: apkAssets.firstOrNull { (name, _) -> name.contains("release", true) }
+
+                    Pair(latestVersion, apk?.second ?: releasePage)
+                } finally {
+                    connection.disconnect()
+                }
+
+                val latestVersion = release.first
+                _appUpdateStatus.value = AppUpdateStatus(
+                    latestVersion = latestVersion,
+                    downloadUrl = release.second,
+                    updateAvailable = AppVersionComparator.isNewer(latestVersion, BuildConfig.VERSION_NAME)
+                )
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (error: Exception) {
+                _appUpdateStatus.value = _appUpdateStatus.value.copy(
+                    isChecking = false,
+                    error = error.message ?: "Unable to check for updates."
+                )
+            }
+        }
+    }
 
     fun startVpnService(explicitServerId: String? = null) {
         val currentSettings = settings.value
@@ -242,5 +319,9 @@ class MainViewModel @Inject constructor(
             appContext.cacheDir.deleteRecursively()
             logRepository.log(LogLevel.INFO, "Settings", "Application cache cleared")
         }
+    }
+
+    private companion object {
+        const val LATEST_RELEASE_API = "https://api.github.com/repos/johnfrainey/avatar-ping-vpn/releases/latest"
     }
 }

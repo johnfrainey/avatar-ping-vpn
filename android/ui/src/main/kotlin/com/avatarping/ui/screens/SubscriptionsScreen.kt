@@ -41,6 +41,7 @@ import com.avatarping.core.model.Subscription
 import com.avatarping.ui.theme.AvatarPingColors
 import java.text.DateFormat
 import java.util.Date
+import java.util.Locale
 
 @Composable
 fun SubscriptionsScreen(
@@ -133,11 +134,77 @@ fun SubscriptionsScreen(
                                     color = AvatarPingColors.TextSecondary
                                 )
                             }
-                            if (sub.isExpired) {
+                            val uploaded = sub.uploadBytesUsed?.coerceAtLeast(0L) ?: 0L
+                            val downloaded = sub.downloadBytesUsed?.coerceAtLeast(0L) ?: 0L
+                            val usedBytes = uploaded + downloaded
+                            val totalBytes = sub.totalBytesLimit?.takeIf { it > 0L }
+                            val hasUsageData = sub.uploadBytesUsed != null || sub.downloadBytesUsed != null
+                            if (totalBytes != null) {
+                                Text(
+                                    text = if (isFa) {
+                                        "مصرف‌شده: ${formatGigabytes(usedBytes)} از ${formatGigabytes(totalBytes)}"
+                                    } else {
+                                        "Used: ${formatGigabytes(usedBytes)} of ${formatGigabytes(totalBytes)}"
+                                    },
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = AvatarPingColors.TextSecondary
+                                )
+                                Text(
+                                    text = if (isFa) {
+                                        "حجم باقی‌مانده: ${formatGigabytes((totalBytes - usedBytes).coerceAtLeast(0L))}"
+                                    } else {
+                                        "Remaining: ${formatGigabytes((totalBytes - usedBytes).coerceAtLeast(0L))}"
+                                    },
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = AvatarPingColors.ElectricBlue
+                                )
+                            } else if (hasUsageData) {
+                                Text(
+                                    text = if (isFa) {
+                                        "مصرف‌شده: ${formatGigabytes(usedBytes)}"
+                                    } else {
+                                        "Used: ${formatGigabytes(usedBytes)}"
+                                    },
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = AvatarPingColors.TextSecondary
+                                )
+                            } else {
+                                Text(
+                                    text = if (isFa) "اطلاعات حجم در دسترس نیست" else "Quota information is unavailable",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = AvatarPingColors.TextSecondary
+                                )
+                            }
+
+                            val expiry = sub.expireTimestampSec
+                            val isExpired = sub.isExpired ||
+                                (expiry != null && expiry > 0L && expiry <= System.currentTimeMillis() / 1000L)
+                            if (expiry != null && expiry > 0L && !isExpired) {
+                                val secondsRemaining = expiry - System.currentTimeMillis() / 1000L
+                                val daysRemaining = secondsRemaining / SECONDS_PER_DAY +
+                                    if (secondsRemaining % SECONDS_PER_DAY > 0L) 1 else 0
+                                Text(
+                                    text = if (isFa) "زمان باقی‌مانده: $daysRemaining روز" else "$daysRemaining days remaining",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = AvatarPingColors.ElectricBlue
+                                )
+                            } else if (expiry == 0L) {
+                                Text(
+                                    text = if (isFa) "بدون تاریخ انقضا" else "No expiration date",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = AvatarPingColors.TextSecondary
+                                )
+                            } else if (isExpired) {
                                 Text(
                                     text = if (isFa) "اشتراک منقضی شده است." else "Subscription expired.",
                                     color = AvatarPingColors.WarningAmber,
                                     style = MaterialTheme.typography.bodySmall
+                                )
+                            } else {
+                                Text(
+                                    text = if (isFa) "اطلاعات زمان انقضا در دسترس نیست" else "Expiry information is unavailable",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = AvatarPingColors.TextSecondary
                                 )
                             }
                             sub.lastError?.let { err ->
@@ -163,6 +230,7 @@ fun SubscriptionsScreen(
                             }
                         }
                     }
+
                 }
             }
         }
@@ -211,3 +279,9 @@ fun SubscriptionsScreen(
         )
     }
 }
+
+private const val SECONDS_PER_DAY = 86_400L
+private const val BYTES_PER_GIGABYTE = 1_073_741_824.0
+
+private fun formatGigabytes(bytes: Long): String =
+    String.format(Locale.US, "%.2f GB", bytes.coerceAtLeast(0L) / BYTES_PER_GIGABYTE)

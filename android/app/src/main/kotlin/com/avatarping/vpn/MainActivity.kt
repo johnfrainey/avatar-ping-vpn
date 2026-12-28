@@ -25,6 +25,7 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalUriHandler
 import androidx.core.content.ContextCompat
 import androidx.hilt.navigation.compose.hiltViewModel
 import androidx.navigation.compose.NavHost
@@ -70,11 +71,16 @@ class MainActivity : ComponentActivity() {
             val vm: MainViewModel = hiltViewModel()
             val settings by vm.settings.collectAsState()
             val status by vm.vpnStatus.collectAsState()
+            val appUpdateStatus by vm.appUpdateStatus.collectAsState()
             val servers by vm.servers.collectAsState()
             val subscriptions by vm.subscriptions.collectAsState()
             val logs by vm.logs.collectAsState()
             val trafficHistory by vm.trafficHistory.collectAsState()
             val testingIds by vm.testingServerIds.collectAsState()
+            val uriHandler = LocalUriHandler.current
+            val openAppUpdate: () -> Unit = {
+                appUpdateStatus.downloadUrl?.let { uriHandler.openUri(it) }
+            }
 
             val vpnPermissionLauncher = rememberLauncherForActivityResult(
                 ActivityResultContracts.StartActivityForResult()
@@ -183,7 +189,10 @@ class MainActivity : ComponentActivity() {
                                     }
                                 },
                                 onOpenServers = { navController.navigate(Routes.SERVERS) },
-                                onOpenLogs = { navController.navigate(Routes.LOGS) }
+                                onOpenLogs = { navController.navigate(Routes.LOGS) },
+                                appUpdateAvailable = appUpdateStatus.updateAvailable,
+                                latestAppVersion = appUpdateStatus.latestVersion,
+                                onOpenAppUpdate = openAppUpdate
                             )
                         }
                         composable(Routes.SERVERS) {
@@ -262,7 +271,13 @@ class MainActivity : ComponentActivity() {
                                 logoResId = R.drawable.avatarping_logo,
                                 coreVersion = vm.coreVersion,
                                 appVersion = BuildConfig.VERSION_NAME,
-                                language = settings.language
+                                language = settings.language,
+                                isCheckingForUpdates = appUpdateStatus.isChecking,
+                                latestAppVersion = appUpdateStatus.latestVersion,
+                                appUpdateAvailable = appUpdateStatus.updateAvailable,
+                                updateCheckError = appUpdateStatus.error,
+                                onCheckForUpdates = vm::checkForUpdates,
+                                onOpenAppUpdate = openAppUpdate
                             )
                         }
                     }

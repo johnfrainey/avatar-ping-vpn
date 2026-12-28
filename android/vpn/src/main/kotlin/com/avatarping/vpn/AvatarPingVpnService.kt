@@ -7,6 +7,7 @@ import android.net.VpnService
 import android.os.Build
 import android.os.ParcelFileDescriptor
 import com.avatarping.config.XrayJsonBuilder
+import com.avatarping.core.model.ConnectionState
 import com.avatarping.core.model.LogLevel
 import com.avatarping.core.model.RoutingMode
 import com.avatarping.core.model.ServerProfile
@@ -54,6 +55,7 @@ class AvatarPingVpnService : VpnService() {
     private var tunInterface: ParcelFileDescriptor? = null
     private var statsJob: Job? = null
     private var connectJob: Job? = null
+    private var healthCheckJob: Job? = null
     private var networkMonitor: NetworkChangeMonitor? = null
     private var tunnelStarted: Boolean = false
     private var sessionStartTimeMs: Long = 0L
@@ -69,6 +71,11 @@ class AvatarPingVpnService : VpnService() {
                 // transition state back to CONNECTED after the user pressed Disconnect.
                 connectJob?.cancel()
                 connectJob = null
+                healthCheckJob?.cancel()
+                healthCheckJob = null
+                networkMonitor?.stop()
+                networkMonitor = null
+                VpnStateMachine.transitionToDisconnecting()
                 serviceScope.launch { stopVpnInternal(stopServiceSelf = true) }
                 return START_NOT_STICKY
             }
@@ -86,6 +93,11 @@ class AvatarPingVpnService : VpnService() {
     override fun onRevoke() {
         connectJob?.cancel()
         connectJob = null
+        healthCheckJob?.cancel()
+        healthCheckJob = null
+        networkMonitor?.stop()
+        networkMonitor = null
+        VpnStateMachine.transitionToDisconnecting()
         serviceScope.launch {
             VpnServiceDependencies.logRepository.log(
                 LogLevel.WARN,
@@ -101,12 +113,20 @@ class AvatarPingVpnService : VpnService() {
         networkMonitor?.stop()
         statsJob?.cancel()
         connectJob?.cancel()
+        healthCheckJob?.cancel()
         teardownTunnelAndCoreSync()
         serviceScope.cancel()
         super.onDestroy()
     }
 
     private suspend fun startVpnInternal(requestedServerId: String?) {
+        statsJob?.cancel()
+        statsJob = null
+        networkMonitor?.stop()
+        networkMonitor = null
+        healthCheckJob?.cancel()
+        healthCheckJob = null
+
         val deps = VpnServiceDependencies
         val settings = deps.settingsRepository.getCurrentSettings()
         val serverId = requestedServerId ?: settings.selectedServerId
@@ -256,6 +276,7 @@ class AvatarPingVpnService : VpnService() {
 
             startTrafficPolling()
             startNetworkMonitor(settings.autoReconnect)
+            startHealthCheck(settings.autoReconnect)
         } catch (ce: CancellationException) {
             teardownTunnelAndCoreSync()
             throw ce
@@ -268,6 +289,8 @@ class AvatarPingVpnService : VpnService() {
 
         statsJob?.cancel()
         statsJob = null
+        healthCheckJob?.cancel()
+        healthCheckJob = null
         networkMonitor?.stop()
         networkMonitor = null
 
@@ -436,15 +459,63 @@ class AvatarPingVpnService : VpnService() {
                     timeoutMs = 5000L
                 )
                 if (check.isFailure) {
-                    VpnServiceDependencies.logRepository.log(
-                        LogLevel.WARN,
-                        "Network",
-                        "Tunnel probe failed after network switch; restarting tunnel"
-                    )
-                    startVpnInternal(active.id)
+                    scheduleReconnect(active.id, "Tunnel probe failed after network switch")
                 }
             }
         }.also { it.start() }
+    }
+
+    private fun startHealthCheck(autoReconnect: Boolean) {
+        healthCheckJob?.cancel()
+        if (!autoReconnect) return
+
+        healthCheckJob = serviceScope.launch {
+            var consecutiveFailures = 0
+            while (
+                isActive &&
+                tunnelStarted &&
+                VpnStateMachine.status.value.state == ConnectionState.CONNECTED
+            ) {
+                delay(HEALTH_CHECK_INTERVAL_MS)
+                if (!isActive || !tunnelStarted) break
+
+                val server = activeServer ?: break
+                val settings = VpnServiceDependencies.settingsRepository.getCurrentSettings()
+                val result = VpnServiceDependencies.xrayEngine.measureActiveDelay(
+                    targetUrl = settings.connectivityTestUrl,
+                    timeoutMs = HEALTH_CHECK_TIMEOUT_MS
+                )
+                if (result.isSuccess) {
+                    consecutiveFailures = 0
+                    continue
+                }
+
+                consecutiveFailures++
+                VpnServiceDependencies.logRepository.log(
+                    LogLevel.WARN,
+                    "ConnectivityMonitor",
+                    "Tunnel health check failed ($consecutiveFailures/$HEALTH_CHECK_FAILURE_LIMIT): " +
+                        (result.exceptionOrNull()?.message ?: "unknown error")
+                )
+                if (consecutiveFailures >= HEALTH_CHECK_FAILURE_LIMIT) {
+                    scheduleReconnect(server.id, "Repeated tunnel health checks failed")
+                    break
+                }
+            }
+        }
+    }
+
+    @Synchronized
+    private fun scheduleReconnect(serverId: String, reason: String) {
+        if (VpnStateMachine.status.value.state != ConnectionState.CONNECTED) return
+        if (connectJob?.isActive == true) return
+
+        healthCheckJob?.cancel()
+        healthCheckJob = null
+        connectJob = serviceScope.launch {
+            VpnServiceDependencies.logRepository.log(LogLevel.WARN, "Network", "$reason; restarting tunnel")
+            startVpnInternal(serverId)
+        }
     }
 
     @Synchronized
@@ -503,5 +574,8 @@ class AvatarPingVpnService : VpnService() {
         const val ACTION_START = "com.avatarping.vpn.ACTION_START"
         const val ACTION_STOP = "com.avatarping.vpn.ACTION_STOP"
         const val EXTRA_SERVER_ID = "extra_server_id"
+        private const val HEALTH_CHECK_INTERVAL_MS = 30_000L
+        private const val HEALTH_CHECK_TIMEOUT_MS = 8_000L
+        private const val HEALTH_CHECK_FAILURE_LIMIT = 2
     }
 }
